@@ -374,7 +374,7 @@ import OSLog
     }
 
     func speakStreamUpgrade(profile: String) async throws -> URLRequest {
-        try await upgrade(recordsLiveStages: false, ticket: .socketTicket(socket: "speak-stream")) {
+        try await upgrade(recordsLiveStages: false, ticket: servesWebapp ? .socketTicket(socket: "speak-stream") : .ticket) {
             try HermesREST.speakStreamUpgrade(base: connection.address, profile: profile, pass: $0)
         }
     }
@@ -389,7 +389,7 @@ import OSLog
         }
     }
 
-    private func upgrade(recordsLiveStages: Bool, ticket route: HermesREST = .ticket,
+    private func upgrade(recordsLiveStages: Bool, ticket route: @autoclosure () -> HermesREST = .ticket,
                          _ build: (HermesREST.UpgradePass) throws -> URLRequest) async throws -> URLRequest {
         do {
             try await signIn()
@@ -399,7 +399,7 @@ import OSLog
                     _ = try await data(.profilesActive)
                     if case .pageToken(let token)? = credential { return .pageToken(token) }
                 }
-                let ticket = try JSONDecoder().decode(BotJSON.self, from: try await data(route))
+                let ticket = try JSONDecoder().decode(BotJSON.self, from: try await data(route()))
                 guard let token = ticket["ticket"].text, !token.isEmpty else { throw BotFailure.unsupported }
                 return .ticket(token)
             }

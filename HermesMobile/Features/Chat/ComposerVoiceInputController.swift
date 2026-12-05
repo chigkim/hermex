@@ -1465,6 +1465,8 @@ final class HandsFreeVoice {
         let presence: @MainActor () -> PushPresence.Viewer?
         let toolStarts: @MainActor () -> Int
         let isCompacting: @MainActor () -> Bool
+        let compactionsSettled: @MainActor () -> Int
+        let isConnected: @MainActor () -> Bool
     }
 
     struct Reply: Equatable {
@@ -1502,6 +1504,7 @@ final class HandsFreeVoice {
     @ObservationIgnored private var held: [String] = []
     @ObservationIgnored private var noticePlaying = false
     @ObservationIgnored private var holding: Task<Void, Never>?
+    @ObservationIgnored private var settledBeforeHold = 0
     @ObservationIgnored private var playerDone: HandsFreePlaybackDone?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var lastSpokenReplyID: String?
@@ -1615,6 +1618,10 @@ final class HandsFreeVoice {
             phase = .listening
             let text: String
             if let saved = await takeHeld() {
+                phase = .thinking
+                while !Task.isCancelled, hooks.isCompacting() || !hooks.isConnected() {
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
                 guard !Task.isCancelled else { return }
                 print("[handsfree] sending what was said during compaction")
                 pendingEcho = nil
@@ -1733,9 +1740,7 @@ final class HandsFreeVoice {
     }
 
     private func speakListeningForInterruption(_ audio: Data, words: String) async -> Bool {
-        capture.arm(.overReply) { [weak self] in
-            DispatchQueue.main.async { self?.interruptPlayback() }
-        }
+        armOverReply()
         let started = Date()
         await play(audio)
         if phase == .listening, interruptedReply {
@@ -1890,9 +1895,7 @@ final class HandsFreeVoice {
         player.stop()
         engine.disconnectNodeOutput(player)
         engine.connect(player, to: engine.mainMixerNode, format: pcm.format)
-        capture.arm(.overReply) { [weak self] in
-            DispatchQueue.main.async { self?.interruptPlayback() }
-        }
+        armOverReply()
         return pcm
     }
 
@@ -1942,25 +1945,35 @@ final class HandsFreeVoice {
         startWorkingCue()
     }
 
+    private func armOverReply() {
+        guard holding == nil else { return }
+        capture.arm(.overReply) { [weak self] in
+            DispatchQueue.main.async { self?.interruptPlayback() }
+        }
+    }
+
     private func armWhileWorking() {
+        guard holding == nil else { return }
         capture.arm(.whileWorking) { [weak self] in
             DispatchQueue.main.async { self?.abortTurn() }
         }
     }
 
     private func holdUntilDone(_ hooks: Hooks) {
+        guard holding == nil else { return }
+        if held.isEmpty { settledBeforeHold = hooks.compactionsSettled() }
         print("[handsfree] spoke while compacting; holding it until compaction ends")
         holding = Task { [weak self] in
             guard let self else { return }
             defer { self.holding = nil }
             guard case .speech(let buffers) = await self.capture.outcome(), !Task.isCancelled else { return }
-            self.playCue(HandsFreeCue.voiceEndBuffer)
+            if self.phase != .speaking { self.playCue(HandsFreeCue.voiceEndBuffer) }
             let text = await self.transcribe(buffers, with: hooks)
             guard !Task.isCancelled else { return }
             if let text, HandsFreeEcho(text: Self.compactingWords, complete: true, heard: 0).isEcho(of: text) {
-                print("[handsfree] dropped held speech as the notice's echo: \(text)")
+                print("[handsfree] dropped held speech as the notice's echo")
             } else if let text {
-                print("[handsfree] holding: \(text)")
+                print("[handsfree] holding what was said")
                 self.held.append(text)
             } else {
                 print("[handsfree] held speech had no words")
@@ -1969,10 +1982,7 @@ final class HandsFreeVoice {
             if self.sendHeldNow() { return }
             switch self.phase {
             case .thinking: self.armWhileWorking()
-            case .speaking:
-                self.capture.arm(.overReply) { [weak self] in
-                    DispatchQueue.main.async { self?.interruptPlayback() }
-                }
+            case .speaking: self.armOverReply()
             default: break
             }
         }
@@ -1980,7 +1990,8 @@ final class HandsFreeVoice {
 
     @discardableResult
     private func sendHeldNow() -> Bool {
-        guard holding == nil, !held.isEmpty, let hooks, !hooks.isCompacting() else { return false }
+        guard holding == nil, !held.isEmpty, let hooks, !hooks.isCompacting(), hooks.isConnected(),
+              hooks.compactionsSettled() > settledBeforeHold else { return false }
         switch phase {
         case .thinking:
             print("[handsfree] compaction over; stopping the turn to send what was said")
@@ -2026,7 +2037,7 @@ final class HandsFreeVoice {
         }
         let quiet = phase == .thinking
         guard !Task.isCancelled, let notice = compactionNotice, quiet || (phase == .speaking && queuedBuffers == 0) else { return }
-        if quiet {
+        if quiet, holding == nil {
             capture.arm(.overReply) { [weak self] in
                 DispatchQueue.main.async { self?.abortTurn() }
             }

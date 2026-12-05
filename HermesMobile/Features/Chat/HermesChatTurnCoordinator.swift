@@ -126,6 +126,7 @@ struct HermesLostTurn: Equatable {
     @ObservationIgnored private(set) var reportedModel: HermesCall.Model?
     @ObservationIgnored private var compactionPending = false
     private(set) var isCompacting = false
+    private(set) var compactionsSettled = 0
     @ObservationIgnored private var pendingEnding: TranscriptTurnRunOutcome.Ending?
     @ObservationIgnored private var endSeenAt: Date?
     @ObservationIgnored private var completedFailed = false
@@ -1096,8 +1097,10 @@ struct HermesLostTurn: Equatable {
         "tool.start", "tool.generating", "tool.complete"
     ]
 
-    private func endCompaction() {
-        if isCompacting { isCompacting = false }
+    private func endCompaction(confirmed: Bool = true) {
+        guard isCompacting else { return }
+        isCompacting = false
+        if confirmed { compactionsSettled += 1 }
     }
 
     private func applyPending(_ rows: BotJSON) {
@@ -1707,7 +1710,7 @@ extension HermesChatTurnCoordinator: HermesConversationOwner {
     }
 
     func conversationDidReset() {
-        endCompaction()
+        endCompaction(confirmed: false)
         requests.reset()
         settings.disconnect()
         activity.delegatedWork.disconnect()
@@ -1804,7 +1807,7 @@ extension HermesChatTurnCoordinator: HermesConversationOwner {
     }
 
     func conversationDidDisconnect(_ failure: BotFailure, retrying: Bool) {
-        endCompaction()
+        endCompaction(confirmed: false)
         endScreenUse()
         drivenLiveActivity?.markStale()
         if failure == .rejected(401) { needsSignIn = true }

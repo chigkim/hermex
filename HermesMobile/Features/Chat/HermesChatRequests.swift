@@ -524,17 +524,24 @@ import Observation
     private func answersAloud(_ request: BotServerRequest) -> Bool {
         guard case .question(let question)? = request.pending, answersQuestionsAloud(), let runtime = engine.runtime
         else { return false }
-        guard aloudQuestionsTaken.insert(request.id).inserted else { return true }
         let answers = question.isBatch
             ? question.questions.filter { !$0.isAnswered }.compactMap { $0.wireID.map { BotQuestionAnswer(questionID: $0, text: Self.askAloudAnswer) } }
             : [BotQuestionAnswer(questionID: nil, text: Self.askAloudAnswer)]
+        guard !answers.isEmpty else { return false }
+        guard aloudQuestionsTaken.insert(request.id).inserted else { return true }
         let action = HermesAnswerAction(generation: engine.generation, runtime: runtime, requestID: request.id,
                                         promptGeneration: request.promptGeneration)
         Task { [weak self, engine] in
-            do {
-                if try await engine.answer(.questions(answers), action, stillCurrent: {}) != nil { return }
-            } catch {}
-            guard let self, action.generation == self.engine.generation,
+            let answered = (try? await engine.answer(.questions(answers), action, stillCurrent: {})) != nil
+            guard let self else { return }
+            if answered {
+                guard self.open.contains(where: { $0.id == request.id }) else { return }
+                self.revision += 1
+                self.open.removeAll { $0.id == request.id }
+                return
+            }
+            self.aloudQuestionsTaken.remove(request.id)
+            guard action.generation == self.engine.generation,
                   !self.open.contains(where: { $0.id == request.id }) else { return }
             self.revision += 1
             self.open.append(request)

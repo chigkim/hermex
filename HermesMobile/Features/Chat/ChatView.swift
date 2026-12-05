@@ -3362,7 +3362,9 @@ struct ChatView: View {
             forwardReplyText: { viewModel.handsFreeReplyText = $0 },
             presence: { viewModel.pushPresence },
             toolStarts: { viewModel.handsFreeToolStarts },
-            isCompacting: { viewModel.isCompacting }
+            isCompacting: { viewModel.isCompacting },
+            compactionsSettled: { viewModel.compactionsSettled },
+            isConnected: { viewModel.isConnectedForHandsFree }
         ))
     }
 

@@ -8800,6 +8800,8 @@ final class ListenAudioSessionController: ListenAudioSessionControlling {
 
 extension ChatViewModel {
     var isReplyingForHandsFree: Bool { activeStreamID != nil }
+    var isConnectedForHandsFree: Bool { hermesTurn?.engine.connectionState == .connected }
+    var compactionsSettled: Int { hermesTurn?.compactionsSettled ?? 0 }
 
     func handsFreeLatestReply() -> HandsFreeVoice.Reply? {
         guard let userIndex = messages.lastIndex(where: { $0.role == "user" }) else { return nil }
