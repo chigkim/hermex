@@ -2666,7 +2666,7 @@ final class HandsFreeCapture: @unchecked Sendable {
         let (verdict, speechStarted, voiceStarted): (HandsFreeSilenceDetector.Verdict?, Callback, Callback) = lock.withLock {
             guard armed, let copy = Self.copy(buffer) else { return (nil, nil, nil) }
             voice.analyze(copy)
-            var verdict = detector.push(decibels: decibels, now: now)
+            var verdict = detector.push(decibels: decibels, voiceAt: voice.lastVoice(), now: now)
             if detector.heardSpeech {
                 if speechStartedAt == nil { speechStartedAt = now }
                 take.append(copy)
@@ -2751,7 +2751,8 @@ struct HandsFreeSilenceDetector {
 
     static let speakingDecibels: Float = -40
     static let pauseAfterSpeech: TimeInterval = 1.4
-    static let longestTake: TimeInterval = 30
+    static let pauseAfterVoice: TimeInterval = 2
+    static let longestTake: TimeInterval = 300
 
     let speechDecibels: Float
     let onset: TimeInterval
@@ -2766,7 +2767,7 @@ struct HandsFreeSilenceDetector {
         onset = mode == .overReply ? 0.35 : 0.1
     }
 
-    mutating func push(decibels: Float?, now: Date) -> Verdict {
+    mutating func push(decibels: Float?, voiceAt: Date?, now: Date) -> Verdict {
         let threshold = heardSpeech ? Self.speakingDecibels : speechDecibels
         let loud = decibels.map { $0.isFinite && $0 > threshold } ?? false
         if loud {
@@ -2776,9 +2777,13 @@ struct HandsFreeSilenceDetector {
             loudSince = nil
         }
         if let lastSpeechAt {
-            if firstSpeechAt == nil { firstSpeechAt = now }
-            let tooLong = now.timeIntervalSince(firstSpeechAt ?? now) >= Self.longestTake
-            return tooLong || now.timeIntervalSince(lastSpeechAt) >= Self.pauseAfterSpeech ? .endOfSpeech : .keepListening
+            let firstSpeechAt = firstSpeechAt ?? now
+            self.firstSpeechAt = firstSpeechAt
+            let voiceSince = max(voiceAt ?? firstSpeechAt, firstSpeechAt)
+            let quiet = now.timeIntervalSince(lastSpeechAt) >= Self.pauseAfterSpeech
+            let voiceless = now.timeIntervalSince(voiceSince) >= Self.pauseAfterVoice
+            let tooLong = now.timeIntervalSince(firstSpeechAt) >= Self.longestTake
+            return quiet || voiceless || tooLong ? .endOfSpeech : .keepListening
         }
         return .keepListening
     }
@@ -2803,6 +2808,10 @@ final class HandsFreeVoiceClassifier: NSObject, SNResultsObserving, @unchecked S
             analyzer.analyze(buffer, atAudioFramePosition: framePosition)
             framePosition += AVAudioFramePosition(buffer.frameLength)
         }
+    }
+
+    func lastVoice() -> Date? {
+        lock.withLock { unavailable ? Date() : lastVoiceAt }
     }
 
     func heardVoice(since date: Date) -> Bool {

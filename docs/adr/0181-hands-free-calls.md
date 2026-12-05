@@ -14,7 +14,7 @@ The call button appears only for Hermes gateway sessions. The legacy webui send 
 
 ## Detect speech by level, confirm it with the sound classifier
 
-`HandsFreeSilenceDetector` starts a take when input stays above −40 dB for 0.1 s and ends it after 1.4 s below that level. A take is capped at 30 s, so steady noise above the threshold cannot hold it open. Silence never ends the call; only the user's tap on End does, the same as hanging up a phone call, so a call can sit open while the user thinks or steps away.
+`HandsFreeSilenceDetector` starts a take when input stays above −40 dB for 0.1 s and ends it after 1.4 s below that level, or after 2 s in which `HandsFreeVoiceClassifier` hears no voice, so steady noise above the threshold (a fan, a car) cannot hold a take open. A long request stays one take however long it runs, because cutting it would send the first part and turn the rest into an interruption, losing the words spoken while the first part is sent. A take ends after 5 minutes only when a voice never stops, such as a TV, or when the classifier is unavailable and loudness alone decides. Silence never ends the call; only the user's tap on End does, the same as hanging up a phone call, so a call can sit open while the user thinks or steps away.
 
 While a reply plays, the bar is −30 dB held for 0.35 s, so echo that cancellation misses does not cut the reply off. When playback ends, `endBargeIn` returns the detector to the normal thresholds even if loud sound was heard during playback.
 

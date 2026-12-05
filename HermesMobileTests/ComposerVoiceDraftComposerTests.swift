@@ -325,12 +325,16 @@ private final class VoiceInputFactoryCounter {
 
 final class HandsFreeSilenceDetectorTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_000)
+    private var lastVoice: Date?
 
-    private func feed(_ detector: inout HandsFreeSilenceDetector, decibels: Float, from: TimeInterval, to: TimeInterval) -> HandsFreeSilenceDetector.Verdict {
+    private func feed(_ detector: inout HandsFreeSilenceDetector, decibels: Float, voice: Bool = false,
+                      from: TimeInterval, to: TimeInterval) -> HandsFreeSilenceDetector.Verdict {
         var verdict = HandsFreeSilenceDetector.Verdict.keepListening
         var time = from
         while time <= to, verdict == .keepListening {
-            verdict = detector.push(decibels: decibels, now: start.addingTimeInterval(time))
+            let now = start.addingTimeInterval(time)
+            if voice { lastVoice = now }
+            verdict = detector.push(decibels: decibels, voiceAt: lastVoice, now: now)
             time += 0.05
         }
         return verdict
@@ -347,15 +351,33 @@ final class HandsFreeSilenceDetectorTests: XCTestCase {
         XCTAssertTrue(detector.heardSpeech)
     }
 
-    func testSteadyNoiseCannotHoldATakeOpen() {
+    func testSteadyNoiseWithoutAVoiceEndsTheTakeSoon() {
         var detector = HandsFreeSilenceDetector(.forRequest)
-        XCTAssertEqual(feed(&detector, decibels: -20, from: 0, to: 120), .endOfSpeech)
+        XCTAssertEqual(feed(&detector, decibels: -20, from: 0, to: 3), .endOfSpeech)
         XCTAssertTrue(detector.heardSpeech)
+    }
+
+    func testLongSpeechIsOneTake() {
+        var detector = HandsFreeSilenceDetector(.forRequest)
+        XCTAssertEqual(feed(&detector, decibels: -20, voice: true, from: 0, to: 120), .keepListening)
+        XCTAssertEqual(feed(&detector, decibels: -70, from: 120.05, to: 122), .endOfSpeech)
+    }
+
+    func testSpeechOverNoiseEndsWhenTheVoiceStops() {
+        var detector = HandsFreeSilenceDetector(.forRequest)
+        XCTAssertEqual(feed(&detector, decibels: -20, voice: true, from: 0, to: 10), .keepListening)
+        XCTAssertEqual(feed(&detector, decibels: -20, from: 10.05, to: 13), .endOfSpeech)
+    }
+
+    func testAVoiceThatNeverStopsEndsAtTheLongestTake() {
+        var detector = HandsFreeSilenceDetector(.forRequest)
+        XCTAssertEqual(feed(&detector, decibels: -20, voice: true, from: 0, to: 299), .keepListening)
+        XCTAssertEqual(feed(&detector, decibels: -20, voice: true, from: 299.05, to: 301), .endOfSpeech)
     }
 
     func testAPauseEndsTheTake() {
         var detector = HandsFreeSilenceDetector(.forRequest)
-        XCTAssertEqual(feed(&detector, decibels: -20, from: 0, to: 2), .keepListening)
+        XCTAssertEqual(feed(&detector, decibels: -20, voice: true, from: 0, to: 2), .keepListening)
         XCTAssertEqual(feed(&detector, decibels: -70, from: 2.05, to: 4), .endOfSpeech)
     }
 }
