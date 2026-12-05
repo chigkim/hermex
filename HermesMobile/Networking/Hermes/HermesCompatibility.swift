@@ -5,9 +5,15 @@ enum HermesCompatibility {
     static let testedVersion = "0.23.1"
     static let titlePreviewVersion = "0.21.6"
     static let titlePreviewLimit = 1_000
+    static let spokenTurnVersion = "0.22.1"
 
     static func supportsTitlePreview(_ version: String?) -> Bool {
         guard let reported = release(version), let minimum = release(titlePreviewVersion) else { return false }
+        return !reported.lexicographicallyPrecedes(minimum)
+    }
+
+    static func supportsSpokenTurns(_ version: String?) -> Bool {
+        guard let reported = release(version), let minimum = release(spokenTurnVersion) else { return false }
         return !reported.lexicographicallyPrecedes(minimum)
     }
 

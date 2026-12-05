@@ -14,6 +14,25 @@ final class HermesRequestTests: XCTestCase {
         XCTAssertNil(try HermesCall.promptSubmit(sessionID: "runtime", text: "hi").params()["title_preview"])
     }
 
+    func testSpokenTurnSendsTheVoiceNoteToTheModelOnlyOnServersThatTakeIt() throws {
+        let call = HermesCall.promptSubmit(sessionID: "runtime", text: "what's on today", spoken: .init(interrupted: true))
+        let params = call.canonicalParams(try call.params(hostVersion: "0.23.6"), hostVersion: "0.23.6")
+        XCTAssertEqual(params["text"]?.text, "what's on today", "the transcript keeps the words said")
+        let modelText = try XCTUnwrap(params["api_text"]?.text)
+        XCTAssertTrue(modelText.hasSuffix("what's on today"), "the model still gets the words said")
+        XCTAssertNotEqual(modelText, "what's on today", "the model gets the spoken-reply note too")
+        XCTAssertNil(params["voice_turn"], "hands-free keeps the chat's own reasoning")
+        XCTAssertEqual(params["interrupted"]?.flag, true)
+
+        let calm = HermesCall.promptSubmit(sessionID: "runtime", text: "hi", spoken: .init(interrupted: false))
+        XCTAssertNil(calm.canonicalParams(try calm.params(), hostVersion: "0.23.6")["interrupted"])
+        for version in ["0.22.0", nil] {
+            let old = call.canonicalParams(try call.params(hostVersion: version), hostVersion: version)
+            XCTAssertNil(old["api_text"]); XCTAssertNil(old["interrupted"])
+        }
+        XCTAssertNil(try call.params(hostVersion: "0.23.6")["api_text"], "the pre-canonical prompt.submit refuses api_text")
+    }
+
     func testApprovalSummarySendsTheFlaggedCommandOutsideTheConversation() throws {
         let input = "Why it was flagged: Deletes files\nCommand: rm ./draft.txt\nWorking directory: /work"
         let call = HermesCall.approvalSummary(input: input, language: ApprovalSummaries.language("ja"), sessionID: "runtime", profile: "dev")

@@ -322,3 +322,192 @@ private final class VoiceInputFactoryCounter {
     var speechRecognizerCalls = 0
     var audioEngineCalls = 0
 }
+
+final class HandsFreeSilenceDetectorTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_000)
+
+    private func feed(_ detector: inout HandsFreeSilenceDetector, decibels: Float, from: TimeInterval, to: TimeInterval) -> HandsFreeSilenceDetector.Verdict {
+        var verdict = HandsFreeSilenceDetector.Verdict.keepListening
+        var time = from
+        while time <= to, verdict == .keepListening {
+            verdict = detector.push(decibels: decibels, now: start.addingTimeInterval(time))
+            time += 0.05
+        }
+        return verdict
+    }
+
+    func testAQuietRoomNeverEndsTheCall() {
+        var detector = HandsFreeSilenceDetector(.forRequest)
+        XCTAssertEqual(feed(&detector, decibels: -70, from: 0, to: 600), .keepListening)
+    }
+
+    func testNormalSpeechIsHeardWhileHermesWorks() {
+        var detector = HandsFreeSilenceDetector(.whileWorking)
+        XCTAssertEqual(feed(&detector, decibels: -35, from: 0, to: 1), .keepListening)
+        XCTAssertTrue(detector.heardSpeech)
+    }
+
+    func testSteadyNoiseCannotHoldATakeOpen() {
+        var detector = HandsFreeSilenceDetector(.forRequest)
+        XCTAssertEqual(feed(&detector, decibels: -20, from: 0, to: 120), .endOfSpeech)
+        XCTAssertTrue(detector.heardSpeech)
+    }
+
+    func testAPauseEndsTheTake() {
+        var detector = HandsFreeSilenceDetector(.forRequest)
+        XCTAssertEqual(feed(&detector, decibels: -20, from: 0, to: 2), .keepListening)
+        XCTAssertEqual(feed(&detector, decibels: -70, from: 2.05, to: 4), .endOfSpeech)
+    }
+}
+
+final class HandsFreeEchoTests: XCTestCase {
+    private let reply = "You're right to call that out — partially. For the first encryption story I did open a couple of full articles."
+
+    func testTheReplyLeakingIntoTheMicrophoneIsAnEcho() {
+        let echo = HandsFreeEcho(text: reply, complete: false, heard: 20)
+        XCTAssertTrue(echo.isEcho(of: "right to call that out."))
+    }
+
+    func testANewQuestionOverTheReplyIsNotAnEcho() {
+        let echo = HandsFreeEcho(text: reply, complete: false, heard: 20)
+        XCTAssertFalse(echo.isEcho(of: "Wait, can you open the Kalshi article instead?"))
+    }
+
+    func testAShortCommandIsNeverTreatedAsAnEcho() {
+        let echo = HandsFreeEcho(text: "Stop the timer when you are done.", complete: true, heard: 10)
+        XCTAssertFalse(echo.isEcho(of: "stop"))
+    }
+
+    func testWordsFromFarLaterInTheReplyAreNotAnEcho() {
+        let long = String(repeating: "Here is some filler about the weather today. ", count: 20) + "Bitcoin fell below fifty thousand."
+        let echo = HandsFreeEcho(text: long, complete: true, heard: 30)
+        XCTAssertFalse(echo.isEcho(of: "bitcoin fell below fifty thousand"))
+    }
+}
+
+@MainActor
+final class HandsFreeReplyFeedTests: XCTestCase {
+    func testACutShortStreamRereadsFromTheLastSentenceHeard() {
+        let feed = HandsFreeReplyFeed()
+        feed.add("It's sunny today. Tomorrow ")
+        let heard = feed.sentCount
+        feed.add("it will rain. Bring an umbrella.")
+        XCTAssertEqual(feed.unheard(after: heard), "Tomorrow it will rain. Bring an umbrella.")
+    }
+
+    func testNothingLeftWhenEverySentenceWasHeard() {
+        let feed = HandsFreeReplyFeed()
+        feed.add("All done.")
+        XCTAssertNil(feed.unheard(after: feed.sentCount))
+    }
+
+    func testWithoutAFinishedSentenceTheWholeReplyIsReread() {
+        let feed = HandsFreeReplyFeed()
+        feed.add("Let me think about")
+        let heard = feed.sentCount
+        feed.add(" that for a second.")
+        XCTAssertEqual(feed.unheard(after: heard), "Let me think about that for a second.")
+    }
+
+    func testTextSentAheadOfSynthesisIsNotCountedAsHeard() {
+        let feed = HandsFreeReplyFeed()
+        feed.add("It's sunny today. Tomorrow it will rain. Bring an umbrella.")
+        let heard = HandsFreeReplyFeed.heardEstimate(sent: feed.sentCount, seconds: 1)
+        XCTAssertEqual(feed.unheard(after: heard), "It's sunny today. Tomorrow it will rain. Bring an umbrella.")
+    }
+    func testAPlainEndWithTooLittleAudioCountsAsCutShort() {
+        XCTAssertFalse(HandsFreeReplyFeed.audioFallsShort(sent: 126, seconds: 8))
+        XCTAssertTrue(HandsFreeReplyFeed.audioFallsShort(sent: 126, seconds: 2.3))
+    }
+}
+
+@MainActor
+final class HandsFreeCueTests: XCTestCase {
+    func testCuesStartAndEndSilentSoTheyDoNotClick() throws {
+        for cue in [HandsFreeCue.failure, HandsFreeCue.working, HandsFreeCue.voiceStart, HandsFreeCue.voiceEnd] {
+            let samples = cue.samples()
+            XCTAssertEqual(samples.count, cue.notes.reduce(0) { $0 + Int(HandsFreeCue.sampleRate * $1.seconds) })
+            XCTAssertEqual(try XCTUnwrap(samples.first), 0, accuracy: 0.001)
+            XCTAssertEqual(try XCTUnwrap(samples.last), 0, accuracy: 0.001)
+            XCTAssertLessThanOrEqual(samples.map(abs).max() ?? 0, cue.peak)
+        }
+        XCTAssertNotNil(HandsFreeCue.failureBuffer)
+        XCTAssertNotNil(HandsFreeCue.workingBuffer)
+        XCTAssertNotNil(HandsFreeCue.voiceStartBuffer)
+        XCTAssertNotNil(HandsFreeCue.voiceEndBuffer)
+    }
+
+    func testTheWorkingCueIsSofterAndShorterThanTheFailureCue() {
+        let energy = { (cue: HandsFreeCue) in cue.samples().reduce(0) { $0 + $1 * $1 } }
+        XCTAssertLessThan(energy(HandsFreeCue.working), energy(HandsFreeCue.failure) / 4)
+        XCTAssertLessThan(HandsFreeCue.working.samples().count, HandsFreeCue.failure.samples().count / 2)
+    }
+
+    func testAQuickAnswerGetsNoWorkingCue() {
+        XCTAssertFalse(HandsFreeCue.workingCueIsDue(toolStarted: false, sinceCue: nil, sinceSent: 4.9))
+        XCTAssertTrue(HandsFreeCue.workingCueIsDue(toolStarted: false, sinceCue: nil, sinceSent: 5))
+    }
+
+    func testAToolStartCuesAtOnceButNotInQuickSuccession() {
+        XCTAssertTrue(HandsFreeCue.workingCueIsDue(toolStarted: true, sinceCue: nil, sinceSent: 1))
+        XCTAssertFalse(HandsFreeCue.workingCueIsDue(toolStarted: true, sinceCue: 1, sinceSent: 2))
+        XCTAssertTrue(HandsFreeCue.workingCueIsDue(toolStarted: true, sinceCue: 3, sinceSent: 4))
+    }
+
+    func testALongToolRepeatsTheCueEveryFiveSeconds() {
+        XCTAssertFalse(HandsFreeCue.workingCueIsDue(toolStarted: false, sinceCue: 4.9, sinceSent: 30))
+        XCTAssertTrue(HandsFreeCue.workingCueIsDue(toolStarted: false, sinceCue: 5, sinceSent: 30))
+    }
+}
+
+final class HandsFreeWAVReaderTests: XCTestCase {
+    private func wav(rate: UInt32 = 24_000, samples: [Int16], declaredBytes: UInt32? = nil) -> Data {
+        func le<T: FixedWidthInteger>(_ value: T) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+        let pcm = samples.reduce(into: Data()) { $0 += le($1) }
+        var data = Data("RIFF".utf8) + le(UInt32(36 + pcm.count)) + Data("WAVE".utf8)
+        data += Data("fmt ".utf8) + le(UInt32(16)) + le(UInt16(1)) + le(UInt16(1)) + le(rate)
+        data += le(rate * 2) + le(UInt16(2)) + le(UInt16(16))
+        return data + Data("data".utf8) + le(declaredBytes ?? UInt32(pcm.count)) + pcm
+    }
+
+    func testRawPCMPassesThrough() {
+        var reader = HandsFreeWAVReader()
+        let pcm = Data([1, 2, 3, 4])
+        XCTAssertEqual(reader.read(pcm), .init(pcm: pcm))
+        XCTAssertEqual(reader.read(pcm), .init(pcm: pcm))
+    }
+
+    func testEachSentenceWAVHeaderIsRemovedAndItsRateReported() {
+        var reader = HandsFreeWAVReader()
+        let first = reader.read(wav(rate: 22_050, samples: [1, 2]))
+        XCTAssertEqual(first, .init(pcm: Data([1, 0, 2, 0]), sampleRate: 22_050))
+        let second = reader.read(wav(rate: 22_050, samples: [3]))
+        XCTAssertEqual(second, .init(pcm: Data([3, 0]), sampleRate: 22_050))
+        XCTAssertFalse(reader.isMidPiece)
+    }
+
+    func testAHeaderSplitAcrossFramesIsJoined() {
+        var reader = HandsFreeWAVReader()
+        let file = wav(samples: [5, 6])
+        XCTAssertEqual(reader.read(file.prefix(20)), .init())
+        XCTAssertEqual(reader.read(file.dropFirst(20)), .init(pcm: Data([5, 0, 6, 0]), sampleRate: 24_000))
+    }
+
+    func testBytesAfterTheDataChunkAreNotPlayed() {
+        var reader = HandsFreeWAVReader()
+        let read = reader.read(wav(samples: [7]) + Data("LIST trailing".utf8))
+        XCTAssertEqual(read.pcm, Data([7, 0]))
+    }
+
+    func testAWAVCutShortIsMidPiece() {
+        var reader = HandsFreeWAVReader()
+        _ = reader.read(wav(samples: [1, 2], declaredBytes: 400))
+        XCTAssertTrue(reader.isMidPiece)
+    }
+
+    func testAZeroSampleRateFails() {
+        var reader = HandsFreeWAVReader()
+        _ = reader.read(wav(rate: 0, samples: [1]))
+        XCTAssertTrue(reader.failed)
+    }
+}

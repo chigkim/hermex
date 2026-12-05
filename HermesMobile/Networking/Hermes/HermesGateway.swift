@@ -142,7 +142,7 @@ import OSLog
     func send(_ call: HermesCall, for consumer: Int?, validateDispatch: (() throws -> Void)?) async throws -> BotJSON {
         var params = try call.params(hostVersion: http.serverVersion)
         guard let socket, !Task.isCancelled, maySend(consumer) else { throw BotFailure.stale }
-        if speaksCanonicalProtocol { params = call.canonicalParams(params) }
+        if speaksCanonicalProtocol { params = call.canonicalParams(params, hostVersion: http.serverVersion) }
         nextID += 1
         let id = nextID, owner = generation
         if speaksCanonicalProtocol, let consumer, let attachment = call.attachment {
@@ -215,7 +215,8 @@ import OSLog
         guard let socket, opening == nil else { return }
         let owner = generation
         for call in calls {
-            guard let params = try? call.canonicalParams(call.params(hostVersion: http.serverVersion)) else { continue }
+            guard let params = try? call.canonicalParams(call.params(hostVersion: http.serverVersion),
+                                                         hostVersion: http.serverVersion) else { continue }
             detachCount += 1
             let frame = BotJSON.object([
                 "jsonrpc": .string("2.0"), "id": .string("detach-\(detachCount)"),
@@ -564,6 +565,67 @@ extension BotFailure {
         case 101: return nil
         case 408, 429, 500...599: self = .rejected(status)
         default: self = .upgradeRefused(status)
+        }
+    }
+}
+
+@MainActor final class HermesSpeakStream {
+    enum Event: Equatable { case start(sampleRate: Double), audio(Data), end(failed: Bool), fallback }
+
+    private let task: URLSessionWebSocketTask
+    private var sends: Task<Void, Never>?
+    private var stopped = false
+
+    init(task: URLSessionWebSocketTask) {
+        self.task = task
+        task.maximumMessageSize = 16 * 1024 * 1024
+        task.resume()
+    }
+
+    func send(text: String) { enqueue(["text": text]) }
+    func finish() { enqueue(["done": true]) }
+
+    func stop() {
+        stopped = true
+        let task = task
+        Task {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { try? await task.send(.string(#"{"stop":true}"#)) }
+                group.addTask { try? await Task.sleep(for: .seconds(1)) }
+                await group.next()
+                group.cancelAll()
+            }
+            task.cancel(with: .normalClosure, reason: nil)
+        }
+    }
+
+    func next() async throws -> Event {
+        while true {
+            switch try await task.receive() {
+            case .data(let pcm):
+                return .audio(pcm)
+            case .string(let text):
+                guard let frame = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { continue }
+                switch frame["type"] as? String {
+                case "start": return .start(sampleRate: (frame["sample_rate"] as? NSNumber)?.doubleValue ?? 24_000)
+                case "end": return .end(failed: frame["failed"] as? Bool == true)
+                case "fallback": return .fallback
+                default: continue
+                }
+            @unknown default:
+                continue
+            }
+        }
+    }
+
+    private func enqueue(_ frame: [String: Any]) {
+        guard !stopped, let body = try? JSONSerialization.data(withJSONObject: frame),
+              let text = String(data: body, encoding: .utf8) else { return }
+        let previous = sends, task = task
+        sends = Task {
+            await previous?.value
+            guard !self.stopped else { return }
+            try? await task.send(.string(text))
         }
     }
 }

@@ -710,7 +710,8 @@ final class PushRegistrationTests: XCTestCase {
         try await client.registerDevice(
             token: "0a1b",
             identity: PushBuildIdentity(bundleID: "com.uzairansar.hermesmobile", environment: .sandbox),
-            pairing: pairing
+            pairing: pairing,
+            lease: nil
         )
 
         let request = try XCTUnwrap(recorded.request)
@@ -725,6 +726,32 @@ final class PushRegistrationTests: XCTestCase {
         XCTAssertEqual(json["environment"] as? String, "sandbox")
         XCTAssertEqual(json["prefs"] as? [String: Bool],
                        ["replies": false, "mute_subagents": false, "previews": false, "presence_suppression": true])
+    }
+
+    func testRelayRegistrationCarriesAHandsFreeCallLeaseInPrefs() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let client = PushRelayClient(session: URLSession(configuration: configuration))
+        let recorded = RecordedRequest()
+        MockURLProtocol.requestHandler = { request in
+            recorded.store(request)
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+        defer { MockURLProtocol.requestHandler = nil }
+
+        try await client.registerDevice(
+            token: "0a1b",
+            identity: PushBuildIdentity(bundleID: "com.uzairansar.hermesmobile", environment: .sandbox),
+            pairing: PushPairing(relayURL: relay, installKey: installA, previewKey: "k"),
+            lease: PushPresenceLease(sessionID: "call-session", until: 1_700_000_120)
+        )
+
+        let body = try XCTUnwrap(recorded.body)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let prefs = try XCTUnwrap(json["prefs"] as? [String: Any])
+        XCTAssertEqual(prefs["active_session_id"] as? String, "call-session")
+        XCTAssertEqual(prefs["active_until"] as? Int, 1_700_000_120)
+        XCTAssertEqual(prefs["presence_suppression"] as? Bool, true)
     }
 
     func testRelayDeleteAddressesTheDeviceTokenAndSurfacesTheStatus() async {
@@ -1368,7 +1395,8 @@ private final class RecordingPushRelay: PushRelayRegistering {
 
     var duringRegister: (() async -> Void)?
 
-    func registerDevice(token: String, identity: PushBuildIdentity, pairing: PushPairing) async throws {
+    func registerDevice(token: String, identity: PushBuildIdentity, pairing: PushPairing,
+                        lease: PushPresenceLease?) async throws {
         registerAttempts += 1
         if failedRegisterAttempts.contains(registerAttempts) { throw PushRelayError.transport }
         if let duringRegister {

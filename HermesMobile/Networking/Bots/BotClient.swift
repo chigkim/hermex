@@ -129,6 +129,13 @@ import Foundation
         }
     }
 
+    func openSpeakStream(profile: String) async throws -> HermesSpeakStream {
+        let attempt = self.attempt
+        let upgrade = try await http.speakStreamUpgrade(profile: profile)
+        try checkOwner(attempt)
+        return HermesSpeakStream(task: http.session.webSocketTask(with: upgrade))
+    }
+
     nonisolated static func speechAudio(fromReply body: Data) throws -> Data {
         guard let url = (try? JSONDecoder().decode(BotJSON.self, from: body))?["data_url"].text,
               url.hasPrefix("data:"), let comma = url.firstIndex(of: ","), url[..<comma].hasSuffix(";base64"),

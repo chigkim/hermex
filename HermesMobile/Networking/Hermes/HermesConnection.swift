@@ -373,6 +373,12 @@ import OSLog
         }
     }
 
+    func speakStreamUpgrade(profile: String) async throws -> URLRequest {
+        try await upgrade(recordsLiveStages: false, ticket: .socketTicket(socket: "speak-stream")) {
+            try HermesREST.speakStreamUpgrade(base: connection.address, profile: profile, pass: $0)
+        }
+    }
+
     func screenUpgrade(ticket: String) throws -> URLRequest {
         prepared(try HermesREST.screenUpgrade(base: connection.address, ticket: ticket))
     }

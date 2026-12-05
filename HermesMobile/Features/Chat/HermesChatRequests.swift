@@ -6,6 +6,7 @@ import Observation
     @ObservationIgnored var onFailure: (String) -> Void = { _ in }
     @ObservationIgnored var onNeedsReattach: () -> Void = {}
     @ObservationIgnored var onOpenChange: () -> Void = {}
+    @ObservationIgnored var answersQuestionsAloud: () -> Bool = { false }
 
     private(set) var open: [BotServerRequest] = [] {
         didSet {
@@ -36,6 +37,10 @@ import Observation
     @ObservationIgnored private var snapshotRevision = 0
     @ObservationIgnored private var envelopeShownWhenLeft: BotRequestWithdrawal.Envelope?
     @ObservationIgnored private var themeRequestsTaken: Set<String> = []
+    @ObservationIgnored private var aloudQuestionsTaken: Set<String> = []
+
+    static let askAloudAnswer = "The user is on a hands-free voice call and cannot see or answer this question. "
+        + "Ask it in your spoken reply instead, and they will answer out loud."
 
     init(engine: HermesConversation) {
         self.engine = engine
@@ -364,7 +369,7 @@ import Observation
 
     func receive(_ envelope: BotJSON) {
         guard let request = BotServerRequest(envelope), request.sessionID == engine.runtime,
-              !answersTheme(envelope) else { return }
+              !answersTheme(envelope), !answersAloud(request) else { return }
         revision += 1
         if let index = open.firstIndex(where: { $0.id == request.id }) {
             if case .approval(let old)? = open[index].pending, old.requestID != request.pending?.requestID {
@@ -512,8 +517,29 @@ import Observation
     private func restore(_ rows: BotJSON) {
         var seen = Set<String>()
         open = (rows.list ?? []).filter { !answersTheme($0) }.compactMap(BotServerRequest.init)
-            .filter { $0.sessionID == engine.runtime && seen.insert($0.id).inserted }
+            .filter { $0.sessionID == engine.runtime && seen.insert($0.id).inserted && !answersAloud($0) }
         retainPendingSummaries()
+    }
+
+    private func answersAloud(_ request: BotServerRequest) -> Bool {
+        guard case .question(let question)? = request.pending, answersQuestionsAloud(), let runtime = engine.runtime
+        else { return false }
+        guard aloudQuestionsTaken.insert(request.id).inserted else { return true }
+        let answers = question.isBatch
+            ? question.questions.filter { !$0.isAnswered }.compactMap { $0.wireID.map { BotQuestionAnswer(questionID: $0, text: Self.askAloudAnswer) } }
+            : [BotQuestionAnswer(questionID: nil, text: Self.askAloudAnswer)]
+        let action = HermesAnswerAction(generation: engine.generation, runtime: runtime, requestID: request.id,
+                                        promptGeneration: request.promptGeneration)
+        Task { [weak self, engine] in
+            do {
+                if try await engine.answer(.questions(answers), action, stillCurrent: {}) != nil { return }
+            } catch {}
+            guard let self, action.generation == self.engine.generation,
+                  !self.open.contains(where: { $0.id == request.id }) else { return }
+            self.revision += 1
+            self.open.append(request)
+        }
+        return true
     }
 
     private func answersTheme(_ envelope: BotJSON) -> Bool {

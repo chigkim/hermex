@@ -23,6 +23,7 @@ struct HermesUnservedProfile: Equatable {
     func hermesDraftKeyDidChange(from: ChatDraftKey, to: ChatDraftKey)
     func hermesChainTipDidResolve()
     func hermesRequestDidFail(_ message: String)
+    var hermesAnswersQuestionsAloud: Bool { get }
     func hermesBackgroundDidChange(_ task: HermesBackgroundTask)
     func hermesGoalDidChange(_ goal: SubmittedGoal?)
     func hermesWorkspaceDidChange()
@@ -131,6 +132,7 @@ struct HermesLostTurn: Equatable {
     @ObservationIgnored private var awaitingStart = false
     @ObservationIgnored private var stopRequested = false
     @ObservationIgnored private var isSubmittingSend = false
+    @ObservationIgnored var nextSpokenTurn: HermesCall.SpokenTurn?
     @ObservationIgnored private var turnsStarted = 0
     @ObservationIgnored private var needsRebuild = false
     @ObservationIgnored private var heldFrames: [BotJSON] = []
@@ -199,6 +201,7 @@ struct HermesLostTurn: Equatable {
         requests.onOpenChange = { [weak self] in self?.syncLiveActivityWaiting() }
         requests.onFailure = { [weak self] in self?.delegate?.hermesRequestDidFail($0) }
         requests.onNeedsReattach = { [weak self] in self?.reattach() }
+        requests.answersQuestionsAloud = { [weak self] in self?.delegate?.hermesAnswersQuestionsAloud ?? false }
         sideTasks.onNeedsReattach = { [weak self] in self?.reattach() }
         slashCommands.onNeedsReattach = { [weak self] in self?.reattach() }
         sideTasks.onBackgroundChange = { [weak self] in self?.delegate?.hermesBackgroundDidChange($0) }
@@ -373,11 +376,14 @@ struct HermesLostTurn: Equatable {
             }
             if mode == .redirect { requests.isStoppingHere = false }
         }
+        let spoken = nextSpokenTurn
+        nextSpokenTurn = nil
         var dispatched = false
         let reply: BotJSON
         do {
             reply = try await engine.write(mode.call(runtime: runtime, text: prompt + mentionNote, fence: engine.fence,
-                                                     images: images.map(\.stored), titlePreview: titlePreview),
+                                                     images: images.map(\.stored), titlePreview: titlePreview,
+                                                     spoken: images.isEmpty ? spoken : nil),
                                            attempt: attempt, runtime: runtime) { try stillCurrent(); dispatched = true; self.promptSent = true }
         } catch {
             if let stale = error as? HermesFenceRefusal { engine.adoptGeneration(stale.generation) }
@@ -601,6 +607,10 @@ struct HermesLostTurn: Equatable {
 
     func speech(for text: String) async throws -> Data {
         try await engine.wire.speech(text: text, profile: engine.target.profile)
+    }
+
+    func openSpeakStream() async throws -> HermesSpeakStream {
+        try await engine.wire.openSpeakStream(profile: engine.target.profile)
     }
 
     func recoverAfterLostAnswer() {

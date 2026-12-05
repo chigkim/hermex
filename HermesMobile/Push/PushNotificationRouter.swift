@@ -172,8 +172,34 @@ struct WebuiPushDestination: Hashable {
         if entry?.owner == owner { entry = nil }
     }
 
+    private(set) var call: Viewer?
+    private var callLease: Task<Void, Never>?
+
+    func updateCall(_ viewer: Viewer?) {
+        guard viewer != call else { return }
+        callLease?.cancel()
+        callLease = nil
+        let ended = call
+        call = viewer
+        guard let viewer else {
+            if let ended { Task { await PushRegistrar.shared?.setPresenceLease(sessionID: nil, on: ended.server) } }
+            return
+        }
+        callLease = Task {
+            while !Task.isCancelled {
+                await PushRegistrar.shared?.setPresenceLease(sessionID: viewer.sessionID, on: viewer.server)
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    func quiets(server: URL, sessionID: String?) -> Bool {
+        guard let call, let sessionID else { return false }
+        return call.server == server && call.sessionID == sessionID
+    }
+
     static func presentation(
-        userInfo: [AnyHashable: Any], viewer: Viewer?, pairings: [URL: PushPairing]
+        userInfo: [AnyHashable: Any], viewer: Viewer?, call: Viewer? = nil, pairings: [URL: PushPairing]
     ) -> UNNotificationPresentationOptions {
         let payload = PushPayload(userInfo: userInfo)
         guard let hash = payload.installHash else { return [] }
@@ -181,11 +207,10 @@ struct WebuiPushDestination: Hashable {
             PushPreviewKeys(installKey: $0.value.installKey, previewKey: $0.value.previewKey).installHash == hash
         }
         guard !servers.isEmpty else { return [] }
-        if let viewer, viewer.sessionID == payload.sessionID,
-           servers[viewer.server]?.effectivePreferences.presenceSuppression == true,
-           !attentionKinds.contains(payload.kind ?? "") {
-            return []
+        let quiet = [viewer, call].compactMap { $0 }.contains {
+            $0.sessionID == payload.sessionID && servers[$0.server]?.effectivePreferences.presenceSuppression == true
         }
+        if quiet, !attentionKinds.contains(payload.kind ?? "") { return [] }
         return [.banner, .list, .sound]
     }
 }

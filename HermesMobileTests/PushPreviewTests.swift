@@ -409,6 +409,7 @@ import XCTest
         var loud = pairing
         loud.preferences = PushPreferences(presenceSuppression: false)
         XCTAssertEqual(PushPresence.presentation(userInfo: reply, viewer: open, pairings: [server: loud]), shown)
+        XCTAssertEqual(PushPresence.presentation(userInfo: reply, viewer: nil, call: open, pairings: [server: pairing]), [])
         XCTAssertEqual(PushPresence.presentation(userInfo: [:], viewer: nil, pairings: [server: pairing]), [])
         XCTAssertEqual(PushPresence.presentation(userInfo: reply, viewer: nil, pairings: [:]), [])
     }

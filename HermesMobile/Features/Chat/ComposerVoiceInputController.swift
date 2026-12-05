@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import os
 import OSLog
+import SoundAnalysis
 import Speech
 import UIKit
 
@@ -1443,5 +1444,1401 @@ private final class ComposerServerAudioRecorder: NSObject, ComposerServerRecordi
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             ownsAudioSession = false
         }
+    }
+}
+
+@MainActor
+@Observable
+final class HandsFreeVoice {
+    enum Phase: Equatable { case off, listening, transcribing, thinking, speaking }
+
+    struct Hooks {
+        let chatID: String
+        let transcribe: ComposerTranscriber
+        let send: @MainActor (String, Bool) async -> Bool
+        let stopReply: @MainActor () async -> Void
+        let isReplying: @MainActor () -> Bool
+        let latestReply: @MainActor () -> Reply?
+        let speech: @MainActor (String) async throws -> Data?
+        let openSpeechStream: @MainActor () async throws -> HermesSpeakStream?
+        let forwardReplyText: @MainActor (((String) -> Void)?) -> Void
+        let presence: @MainActor () -> PushPresence.Viewer?
+        let toolStarts: @MainActor () -> Int
+        let isCompacting: @MainActor () -> Bool
+    }
+
+    struct Reply: Equatable {
+        let id: String
+        let text: String
+    }
+
+    private enum StreamOutcome {
+        case played(armed: Bool)
+        case cutShort(remainder: String)
+        case silent
+        case aborted
+    }
+
+    static let shared = HandsFreeVoice()
+
+    private(set) var phase: Phase = .off
+    private(set) var lastError: String?
+    private(set) var pendingPermissionChatID: String?
+    var isOn: Bool { phase != .off }
+    var holdsMicrophone: Bool { isOn || pendingPermissionChatID != nil }
+
+    func isInCall(_ chatID: String) -> Bool { isOn && hooks?.chatID == chatID }
+
+    @ObservationIgnored private var hooks: Hooks?
+    @ObservationIgnored private let engine = AVAudioEngine()
+    @ObservationIgnored private let capture = HandsFreeCapture()
+    @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private let player = AVAudioPlayerNode()
+    @ObservationIgnored private var cueOnPlayer = false
+    @ObservationIgnored private var workingCue: Task<Void, Never>?
+    @ObservationIgnored private var compactionNotice: AVAudioPCMBuffer?
+    @ObservationIgnored private var compactionAnnounced = false
+    @ObservationIgnored private var announcing: Task<Void, Never>?
+    @ObservationIgnored private var held: [String] = []
+    @ObservationIgnored private var noticePlaying = false
+    @ObservationIgnored private var holding: Task<Void, Never>?
+    @ObservationIgnored private var playerDone: HandsFreePlaybackDone?
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var lastSpokenReplyID: String?
+    @ObservationIgnored private var activeStream: HermesSpeakStream?
+    @ObservationIgnored private var openingStream: Task<HermesSpeakStream?, Never>?
+    @ObservationIgnored private var queuedBuffers = 0
+    @ObservationIgnored private var interruptedReply = false
+    @ObservationIgnored private var pendingEcho: HandsFreeEcho?
+    @ObservationIgnored private var framesPlayed = 0
+    @ObservationIgnored private var playbackGeneration = 0
+    @ObservationIgnored private var aborting: Task<Void, Never>?
+
+    func register(_ hooks: Hooks) {
+        guard !isOn || self.hooks?.chatID == hooks.chatID else { return }
+        self.hooks = hooks
+    }
+
+    func chatClosed(_ chatID: String) {
+        guard hooks?.chatID == chatID else { return }
+        pendingPermissionChatID = nil
+        stop()
+        hooks = nil
+    }
+
+    func toggle() {
+        if isOn { return stop() }
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            start()
+        case .undetermined:
+            guard pendingPermissionChatID == nil, let chatID = hooks?.chatID else { return }
+            pendingPermissionChatID = chatID
+            Task { [weak self] in
+                let granted = await ComposerVoiceMicrophonePermissionRequester.request()
+                guard let self, self.pendingPermissionChatID == chatID else { return }
+                self.pendingPermissionChatID = nil
+                guard granted else { return self.microphoneDenied() }
+                guard self.hooks?.chatID == chatID, !AppLock.shared.isLocked,
+                      UIApplication.shared.applicationState == .active else { return }
+                self.start()
+            }
+        default:
+            microphoneDenied()
+        }
+    }
+
+    func clearError() { lastError = nil }
+
+    private func microphoneDenied() {
+        lastError = String(localized: "Hermex needs microphone access for calls. Turn it on in Settings.")
+    }
+
+    private func start() {
+        guard !isOn, hooks != nil else { return }
+        lastError = nil
+        do {
+            try startAudio()
+        } catch {
+            lastError = error.localizedDescription
+            print("[handsfree] audio start failed: \(error)")
+            stopAudio()
+            return
+        }
+        observeAudioSession()
+        capture.onVoiceStart { [weak self] in
+            DispatchQueue.main.async { self?.playVoiceStartCue() }
+        }
+        lastSpokenReplyID = hooks?.latestReply()?.id
+        PushPresence.shared.updateCall(hooks?.presence())
+        phase = .listening
+        loop = Task { [weak self] in await self?.run() }
+    }
+
+    func stop() {
+        pendingPermissionChatID = nil
+        guard isOn else { return }
+        loop?.cancel()
+        loop = nil
+        capture.cancel()
+        hooks?.forwardReplyText(nil)
+        activeStream?.stop()
+        activeStream = nil
+        if let opening = openingStream { Task { await opening.value?.stop() } }
+        openingStream = nil
+        playbackGeneration += 1
+        queuedBuffers = 0
+        interruptedReply = false
+        pendingEcho = nil
+        aborting = nil
+        announcing?.cancel()
+        announcing = nil
+        compactionAnnounced = false
+        holding?.cancel()
+        holding = nil
+        held = []
+        noticePlaying = false
+        stopWorkingCue()
+        player.stop()
+        playerDone?.finish()
+        playerDone = nil
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+        stopAudio()
+        PushPresence.shared.updateCall(nil)
+        phase = .off
+    }
+
+    private func run() async {
+        var bargedIn = false
+        while !Task.isCancelled, let hooks {
+            phase = .listening
+            let text: String
+            if let saved = await takeHeld() {
+                guard !Task.isCancelled else { return }
+                print("[handsfree] sending what was said during compaction")
+                pendingEcho = nil
+                text = saved
+                bargedIn = false
+            } else {
+                if !bargedIn { capture.arm(.forRequest, onSpeechStart: nil) }
+                bargedIn = false
+                switch await capture.outcome() {
+                case .cancelled:
+                    return
+                case .speech(let buffers):
+                    guard !Task.isCancelled else { return }
+                    let seconds = buffers.reduce(0) { $0 + Double($1.frameLength) / $1.format.sampleRate }
+                    print("[handsfree] speech done, sending \(String(format: "%.1f", seconds)) s to transcription")
+                    playCue(HandsFreeCue.voiceEndBuffer)
+                    phase = .transcribing
+                    let transcript = await transcribe(buffers, with: hooks)
+                    let echo = pendingEcho
+                    pendingEcho = nil
+                    guard !Task.isCancelled else { return }
+                    guard let transcript else { continue }
+                    if let echo, echo.isEcho(of: transcript) {
+                        bargedIn = await resumeAfterEcho(echo, hooks)
+                        continue
+                    }
+                    text = transcript
+                }
+            }
+            phase = .thinking
+            await aborting?.value
+            aborting = nil
+            await hooks.stopReply()
+            guard !Task.isCancelled else { return }
+            let feed = HandsFreeReplyFeed()
+            hooks.forwardReplyText { feed.add($0) }
+            let opening = Task { @MainActor () -> HermesSpeakStream? in
+                do { return try await hooks.openSpeechStream() } catch {
+                    print("[handsfree] no speech stream: \(HermesConnectionLog.reason(error))")
+                    return nil
+                }
+            }
+            openingStream = opening
+            let interrupted = interruptedReply
+            interruptedReply = false
+            let sent = await hooks.send(text, interrupted)
+            if sent, !Task.isCancelled { PushPresence.shared.updateCall(hooks.presence()) }
+            let opened = await opening.value
+            guard !Task.isCancelled else {
+                opened?.stop()
+                return
+            }
+            openingStream = nil
+            guard sent else {
+                print("[handsfree] the spoken message was not sent")
+                opened?.stop()
+                hooks.forwardReplyText(nil)
+                await playFailureCue()
+                continue
+            }
+            listenWhileWorking()
+            var remainder: String?
+            if let stream = opened {
+                feed.attach(stream)
+                let outcome = await speakStreaming(stream, feed: feed, hooks)
+                guard !Task.isCancelled else { return }
+                hooks.forwardReplyText(nil)
+                switch outcome {
+                case .played(let armed):
+                    lastSpokenReplyID = hooks.latestReply()?.id
+                    bargedIn = armed
+                    continue
+                case .cutShort(let rest):
+                    print("[handsfree] speech stream ended early; reading the rest")
+                    lastSpokenReplyID = hooks.latestReply()?.id
+                    remainder = rest
+                case .silent:
+                    print("[handsfree] speech stream was silent; reading the whole reply")
+                case .aborted:
+                    bargedIn = true
+                    continue
+                }
+            } else {
+                hooks.forwardReplyText(nil)
+                await waitForReply(hooks)
+            }
+            guard !Task.isCancelled else { return }
+            if phase == .listening {
+                bargedIn = true
+                continue
+            }
+            capture.endBargeIn()
+            stopWorkingCue()
+            let words: String
+            if let remainder {
+                words = remainder
+            } else {
+                guard let reply = hooks.latestReply(), reply.id != lastSpokenReplyID else {
+                    print("[handsfree] no new reply to read")
+                    await playFailureCue()
+                    continue
+                }
+                lastSpokenReplyID = reply.id
+                words = reply.text
+            }
+            phase = .speaking
+            do {
+                if let audio = try await hooks.speech(words), !Task.isCancelled {
+                    bargedIn = await speakListeningForInterruption(audio, words: words)
+                }
+            } catch {
+                print("[handsfree] speech failed: \(HermesConnectionLog.reason(error))")
+                if !Task.isCancelled { await playFailureCue() }
+            }
+        }
+    }
+
+    private func speakListeningForInterruption(_ audio: Data, words: String) async -> Bool {
+        capture.arm(.overReply) { [weak self] in
+            DispatchQueue.main.async { self?.interruptPlayback() }
+        }
+        let started = Date()
+        await play(audio)
+        if phase == .listening, interruptedReply {
+            let heard = HandsFreeReplyFeed.heardEstimate(sent: words.count, seconds: Date().timeIntervalSince(started))
+            pendingEcho = HandsFreeEcho(text: words, complete: true, heard: heard)
+        }
+        guard !Task.isCancelled else { return false }
+        capture.endBargeIn()
+        return true
+    }
+
+    private func speakStreaming(_ stream: HermesSpeakStream, feed: HandsFreeReplyFeed, _ hooks: Hooks) async -> StreamOutcome {
+        guard phase != .listening else {
+            stream.stop()
+            return .aborted
+        }
+        activeStream = stream
+        let generation = playbackGeneration
+        let replyDone = HandsFreeFlag()
+        let finisher = Task { @MainActor [weak self] in
+            await self?.waitForReply(hooks)
+            replyDone.isSet = true
+            stream.finish()
+        }
+        let waitingForAudio = HandsFreeFlag()
+        let gapCues = Task { @MainActor [weak self] in
+            var tools = hooks.toolStarts()
+            var silentSince: Date?
+            var lastCue: Date?
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let voice = self, !Task.isCancelled, generation == voice.playbackGeneration else { return }
+                let count = hooks.toolStarts()
+                let now = Date()
+                guard voice.phase == .speaking, voice.queuedBuffers == 0, !replyDone.isSet else {
+                    if voice.phase != .speaking || replyDone.isSet { tools = count }
+                    silentSince = nil
+                    lastCue = nil
+                    continue
+                }
+                defer { tools = count }
+                if voice.noteCompaction(hooks) { lastCue = now }
+                if silentSince == nil {
+                    print("[handsfree] reply audio ran out; waiting for more")
+                    waitingForAudio.isSet = true
+                }
+                let since = silentSince ?? now
+                silentSince = since
+                guard HandsFreeCue.workingCueIsDue(toolStarted: count > tools, sinceCue: lastCue.map { now.timeIntervalSince($0) },
+                                                   sinceSent: now.timeIntervalSince(since)) else { continue }
+                lastCue = now
+                voice.playWorkingCue()
+            }
+        }
+        defer {
+            finisher.cancel()
+            gapCues.cancel()
+            if activeStream === stream { activeStream = nil }
+        }
+        var sampleRate = 24_000.0
+        var pcm: HandsFreePCM?
+        var endedEarly = false
+        var sentAtLastAudio = 0
+        var framesReceived = 0
+        var wav = HandsFreeWAVReader()
+        receiving: while !Task.isCancelled, generation == playbackGeneration {
+            let event: HermesSpeakStream.Event
+            do { event = try await stream.next() } catch {
+                if generation == playbackGeneration, phase != .listening {
+                    print("[handsfree] speech stream failed: \(HermesConnectionLog.reason(error))")
+                    endedEarly = true
+                }
+                break receiving
+            }
+            switch event {
+            case .start(let rate):
+                sampleRate = rate
+            case .audio(let frame):
+                guard generation == playbackGeneration, phase != .listening else { break receiving }
+                let read = wav.read(frame)
+                if let rate = read.sampleRate {
+                    if pcm == nil { sampleRate = rate } else if rate != sampleRate { wav.fail() }
+                }
+                guard !wav.failed else {
+                    print("[handsfree] speech stream sent unusable audio")
+                    stream.stop()
+                    endedEarly = true
+                    break receiving
+                }
+                guard !read.pcm.isEmpty else { continue receiving }
+                if pcm == nil {
+                    guard let started = startStreamPlayback(sampleRate: sampleRate) else { break receiving }
+                    pcm = started
+                }
+                if waitingForAudio.isSet {
+                    print("[handsfree] reply audio resumed")
+                    waitingForAudio.isSet = false
+                }
+                if cueOnPlayer, let format = pcm?.format {
+                    cueOnPlayer = false
+                    player.stop()
+                    engine.disconnectNodeOutput(player)
+                    engine.connect(player, to: engine.mainMixerNode, format: format)
+                }
+                if let buffer = pcm?.buffer(appending: read.pcm) {
+                    framesReceived += Int(buffer.frameLength)
+                    schedule(buffer, generation: generation)
+                }
+                sentAtLastAudio = feed.sentCount
+            case .end(let failed):
+                endedEarly = failed || !replyDone.isSet || wav.isMidPiece
+                    || HandsFreeReplyFeed.audioFallsShort(sent: feed.sentCount, seconds: Double(framesReceived) / sampleRate)
+                break receiving
+            case .fallback:
+                break receiving
+            }
+        }
+        if phase == .listening, interruptedReply, framesPlayed > 0 {
+            let heard = HandsFreeReplyFeed.heardEstimate(sent: feed.sentCount, seconds: Double(framesPlayed) / sampleRate)
+            pendingEcho = HandsFreeEcho(text: feed.text, complete: false, heard: heard)
+        }
+        guard pcm != nil else {
+            stream.stop()
+            if phase == .listening { return .aborted }
+            if generation == playbackGeneration { await finisher.value }
+            return Task.isCancelled ? .played(armed: false) : .silent
+        }
+        await drainPlayback(generation: generation)
+        print("[handsfree] reply audio ended")
+        guard !Task.isCancelled else { return .played(armed: false) }
+        if endedEarly, phase == .speaking {
+            while !replyDone.isSet, phase == .speaking, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            guard !Task.isCancelled else { return .played(armed: false) }
+            let heard = HandsFreeReplyFeed.heardEstimate(sent: sentAtLastAudio, seconds: Double(framesReceived) / sampleRate)
+            if phase == .speaking, let rest = feed.unheard(after: heard) { return .cutShort(remainder: rest) }
+        }
+        if phase == .speaking { try? await Task.sleep(for: .milliseconds(300)) }
+        guard !Task.isCancelled else { return .played(armed: false) }
+        capture.endBargeIn()
+        return .played(armed: true)
+    }
+
+    private func startStreamPlayback(sampleRate: Double) -> HandsFreePCM? {
+        guard let pcm = HandsFreePCM(sampleRate: sampleRate), engineRunning() else { return nil }
+        print("[handsfree] reply audio started")
+        stopWorkingCue()
+        phase = .speaking
+        queuedBuffers = 0
+        framesPlayed = 0
+        player.stop()
+        engine.disconnectNodeOutput(player)
+        engine.connect(player, to: engine.mainMixerNode, format: pcm.format)
+        capture.arm(.overReply) { [weak self] in
+            DispatchQueue.main.async { self?.interruptPlayback() }
+        }
+        return pcm
+    }
+
+    private func schedule(_ buffer: AVAudioPCMBuffer, generation: Int) {
+        queuedBuffers += 1
+        let frames = Int(buffer.frameLength)
+        player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, generation == self.playbackGeneration, self.queuedBuffers > 0 else { return }
+                self.framesPlayed += frames
+                self.queuedBuffers -= 1
+                if self.queuedBuffers == 0 { self.playerDone?.finish() }
+            }
+        }
+        if !player.isPlaying, engine.isRunning { player.play() }
+    }
+
+    private func engineRunning() -> Bool {
+        if !engine.isRunning { try? engine.start() }
+        guard engine.isRunning else {
+            print("[handsfree] audio engine is not running; skipping playback")
+            return false
+        }
+        return true
+    }
+
+    private func abandonPlayback() {
+        guard phase == .speaking else { return }
+        activeStream?.stop()
+        activeStream = nil
+        playbackGeneration += 1
+        queuedBuffers = 0
+        player.stop()
+        playerDone?.finish()
+    }
+
+    private func drainPlayback(generation: Int) async {
+        guard generation == playbackGeneration, phase == .speaking, queuedBuffers > 0 else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            playerDone = HandsFreePlaybackDone(continuation)
+        }
+        playerDone = nil
+    }
+
+    private func listenWhileWorking() {
+        armWhileWorking()
+        startWorkingCue()
+    }
+
+    private func armWhileWorking() {
+        capture.arm(.whileWorking) { [weak self] in
+            DispatchQueue.main.async { self?.abortTurn() }
+        }
+    }
+
+    private func holdUntilDone(_ hooks: Hooks) {
+        print("[handsfree] spoke while compacting; holding it until compaction ends")
+        holding = Task { [weak self] in
+            guard let self else { return }
+            defer { self.holding = nil }
+            guard case .speech(let buffers) = await self.capture.outcome(), !Task.isCancelled else { return }
+            self.playCue(HandsFreeCue.voiceEndBuffer)
+            let text = await self.transcribe(buffers, with: hooks)
+            guard !Task.isCancelled else { return }
+            if let text, HandsFreeEcho(text: Self.compactingWords, complete: true, heard: 0).isEcho(of: text) {
+                print("[handsfree] dropped held speech as the notice's echo: \(text)")
+            } else if let text {
+                print("[handsfree] holding: \(text)")
+                self.held.append(text)
+            } else {
+                print("[handsfree] held speech had no words")
+            }
+            self.holding = nil
+            if self.sendHeldNow() { return }
+            switch self.phase {
+            case .thinking: self.armWhileWorking()
+            case .speaking:
+                self.capture.arm(.overReply) { [weak self] in
+                    DispatchQueue.main.async { self?.interruptPlayback() }
+                }
+            default: break
+            }
+        }
+    }
+
+    @discardableResult
+    private func sendHeldNow() -> Bool {
+        guard holding == nil, !held.isEmpty, let hooks, !hooks.isCompacting() else { return false }
+        switch phase {
+        case .thinking:
+            print("[handsfree] compaction over; stopping the turn to send what was said")
+            abortTurn()
+        case .speaking:
+            print("[handsfree] compaction over; stopping the reply to send what was said")
+            interruptPlayback()
+        default:
+            return false
+        }
+        return true
+    }
+
+    private func takeHeld() async -> String? {
+        if holding != nil { print("[handsfree] turn over; collecting held speech (\(held.count) so far)") }
+        await holding?.value
+        holding = nil
+        defer { held = [] }
+        return held.isEmpty ? nil : held.joined(separator: " ")
+    }
+
+    private func noteCompaction(_ hooks: Hooks) -> Bool {
+        guard hooks.isCompacting() else {
+            compactionAnnounced = false
+            sendHeldNow()
+            return false
+        }
+        guard !compactionAnnounced else { return false }
+        compactionAnnounced = true
+        announcing?.cancel()
+        announcing = Task { [weak self] in await self?.announceCompaction(hooks) }
+        return true
+    }
+
+    private func announceCompaction(_ hooks: Hooks) async {
+        print("[handsfree] compacting; saying so")
+        if compactionNotice == nil {
+            do {
+                compactionNotice = try await hooks.speech(Self.compactingWords).flatMap(Self.pcmBuffer)
+            } catch {
+                print("[handsfree] compaction notice failed: \(HermesConnectionLog.reason(error))")
+            }
+        }
+        let quiet = phase == .thinking
+        guard !Task.isCancelled, let notice = compactionNotice, quiet || (phase == .speaking && queuedBuffers == 0) else { return }
+        if quiet {
+            capture.arm(.overReply) { [weak self] in
+                DispatchQueue.main.async { self?.abortTurn() }
+            }
+        }
+        guard engineRunning() else { return }
+        print("[handsfree] compaction notice playing")
+        noticePlaying = true
+        playCue(notice) { [weak self] in
+            guard let self, self.noticePlaying else { return }
+            print("[handsfree] compaction notice ended")
+            self.noticePlaying = false
+            guard quiet, self.phase == .thinking else { return }
+            self.armWhileWorking()
+        }
+    }
+
+    private static let compactingWords = String(localized: "Please wait, I'm compacting the conversation.")
+
+    private static func pcmBuffer(_ audio: Data) -> AVAudioPCMBuffer? {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("handsfree-notice-\(UUID().uuidString).\(fileExtension(for: audio))")
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard (try? audio.write(to: url)) != nil, let file = try? AVAudioFile(forReading: url),
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: buffer)) != nil else { return nil }
+        return buffer
+    }
+
+    private func startWorkingCue() {
+        guard let hooks else { return }
+        workingCue?.cancel()
+        workingCue = Task { [weak self] in
+            let sent = Date()
+            var tools = hooks.toolStarts()
+            var lastCue: Date?
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let voice = self, voice.phase == .thinking, !Task.isCancelled else { return }
+                let count = hooks.toolStarts()
+                defer { tools = count }
+                let now = Date()
+                if voice.noteCompaction(hooks) {
+                    lastCue = now
+                    continue
+                }
+                guard HandsFreeCue.workingCueIsDue(toolStarted: count > tools, sinceCue: lastCue.map { now.timeIntervalSince($0) },
+                                                   sinceSent: now.timeIntervalSince(sent)) else { continue }
+                lastCue = now
+                voice.playWorkingCue()
+            }
+        }
+    }
+
+    private func playWorkingCue() {
+        guard !noticePlaying else { return }
+        print("[handsfree] working cue")
+        playCue(HandsFreeCue.workingBuffer)
+    }
+
+    private func playVoiceStartCue() {
+        guard phase == .listening else { return }
+        print("[handsfree] speech registered")
+        playCue(HandsFreeCue.voiceStartBuffer)
+    }
+
+    private func playCue(_ cue: AVAudioPCMBuffer?, then done: (@MainActor @Sendable () -> Void)? = nil) {
+        guard let cue, engineRunning() else { return }
+        player.stop()
+        engine.disconnectNodeOutput(player)
+        engine.connect(player, to: engine.mainMixerNode, format: cue.format)
+        player.scheduleBuffer(cue, at: nil, options: [], completionCallbackType: .dataPlayedBack) { _ in
+            guard let done else { return }
+            Task { @MainActor in done() }
+        }
+        player.play()
+        cueOnPlayer = true
+    }
+
+    private func stopWorkingCue() {
+        workingCue?.cancel()
+        workingCue = nil
+        guard cueOnPlayer else { return }
+        cueOnPlayer = false
+        player.stop()
+    }
+
+    private func resumeAfterEcho(_ echo: HandsFreeEcho, _ hooks: Hooks) async -> Bool {
+        print("[handsfree] heard its own reply; resuming it")
+        interruptedReply = false
+        phase = .thinking
+        listenWhileWorking()
+        await waitForReply(hooks)
+        guard !Task.isCancelled else { return false }
+        if phase == .listening { return true }
+        capture.endBargeIn()
+        stopWorkingCue()
+        let reply = hooks.latestReply()
+        if let reply { lastSpokenReplyID = reply.id }
+        let source = echo.complete ? echo.text : reply?.text ?? echo.text
+        guard let rest = HandsFreeReplyFeed.unheard(source, after: echo.heard) else { return true }
+        phase = .speaking
+        do {
+            guard let audio = try await hooks.speech(rest), !Task.isCancelled else { return false }
+            return await speakListeningForInterruption(audio, words: rest)
+        } catch {
+            print("[handsfree] speech failed: \(HermesConnectionLog.reason(error))")
+            if !Task.isCancelled { await playFailureCue() }
+            return false
+        }
+    }
+
+    private func abortTurn() {
+        guard phase == .thinking, let hooks else { return }
+        if hooks.isCompacting() { return holdUntilDone(hooks) }
+        print("[handsfree] spoke while Hermes was working; stopping the turn")
+        interruptedReply = true
+        capture.endBargeIn()
+        activeStream?.stop()
+        activeStream = nil
+        phase = .listening
+        stopWorkingCue()
+        aborting = Task { await hooks.stopReply() }
+    }
+
+    private func interruptPlayback() {
+        guard phase == .speaking else { return }
+        if let hooks, hooks.isCompacting() { return holdUntilDone(hooks) }
+        print("[handsfree] interrupted by speech")
+        interruptedReply = true
+        activeStream?.stop()
+        activeStream = nil
+        playbackGeneration += 1
+        queuedBuffers = 0
+        player.stop()
+        playerDone?.finish()
+        phase = .listening
+    }
+
+    private func transcribe(_ buffers: [AVAudioPCMBuffer], with hooks: Hooks) async -> String? {
+        do {
+            let audio = try HandsFreeCapture.m4a(from: buffers)
+            let response = try await hooks.transcribe(audio, HermesTranscription.mimeType)
+            let text = response.transcript?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return text.isEmpty ? nil : text
+        } catch {
+            print("[handsfree] transcription failed: \(HermesConnectionLog.reason(error))")
+            if !Task.isCancelled { await playFailureCue() }
+            return nil
+        }
+    }
+
+    private func waitForReply(_ hooks: Hooks) async {
+        let started = Date()
+        while !Task.isCancelled, phase != .listening, !hooks.isReplying(), hooks.latestReply() == nil,
+              Date().timeIntervalSince(started) < 30 {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        while !Task.isCancelled, phase != .listening, hooks.isReplying(), Date().timeIntervalSince(started) < 900 {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        guard phase != .listening else { return }
+        try? await Task.sleep(for: .milliseconds(600))
+    }
+
+    private func play(_ audio: Data) async {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("handsfree-reply-\(UUID().uuidString).\(Self.fileExtension(for: audio))")
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard (try? audio.write(to: url)) != nil, let file = try? AVAudioFile(forReading: url) else {
+            print("[handsfree] could not decode \(audio.count) bytes of speech")
+            return await playFailureCue()
+        }
+        engine.disconnectNodeOutput(player)
+        engine.connect(player, to: engine.mainMixerNode, format: file.processingFormat)
+        guard engineRunning() else { return }
+        print("[handsfree] reply audio started (whole reply)")
+        defer { print("[handsfree] reply audio ended") }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let done = HandsFreePlaybackDone(continuation)
+            playerDone = done
+            player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { _ in
+                DispatchQueue.main.async { done.finish() }
+            }
+            player.play()
+        }
+        playerDone = nil
+        try? await Task.sleep(for: .milliseconds(300))
+    }
+
+    private func playFailureCue() async {
+        guard isOn, let cue = HandsFreeCue.failureBuffer, engineRunning() else { return }
+        playbackGeneration += 1
+        queuedBuffers = 0
+        player.stop()
+        engine.disconnectNodeOutput(player)
+        engine.connect(player, to: engine.mainMixerNode, format: cue.format)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let done = HandsFreePlaybackDone(continuation)
+            playerDone = done
+            player.scheduleBuffer(cue, at: nil, options: [], completionCallbackType: .dataPlayedBack) { _ in
+                DispatchQueue.main.async { done.finish() }
+            }
+            player.play()
+        }
+        playerDone = nil
+        try? await Task.sleep(for: .milliseconds(300))
+    }
+
+    private static func fileExtension(for audio: Data) -> String {
+        let head = [UInt8](audio.prefix(4))
+        if head.starts(with: Array("RIFF".utf8)) { return "wav" }
+        if head.starts(with: Array("OggS".utf8)) { return "ogg" }
+        if head.starts(with: Array("fLaC".utf8)) { return "flac" }
+        return "mp3"
+    }
+
+    private func startAudio() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .default,
+                                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP])
+        try session.setActive(true)
+        ComposerAudioCaptureState.shared.setCapturing(true)
+        try startEngine()
+    }
+
+    private func startEngine() throws {
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        if !input.isVoiceProcessingEnabled {
+            do { try input.setVoiceProcessingEnabled(true) } catch { print("[handsfree] no voice processing: \(error)") }
+        }
+        input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: true, duckingLevel: .min)
+        if player.engine == nil { engine.attach(player) }
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw BotFailure.unsupported }
+        let capture = capture
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+            capture.push(buffer)
+        }
+        engine.prepare()
+        try engine.start()
+    }
+
+    private func stopAudio() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        ComposerAudioCaptureState.shared.setCapturing(false)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification,
+                                            object: nil, queue: .main) { [weak self] note in
+            let info = note.userInfo
+            let type = (info?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
+            MainActor.assumeIsolated {
+                if type == .began { self?.abandonPlayback() } else if type == .ended { self?.resumeAudio() }
+            }
+        })
+        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                            object: engine, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resumeAudio() }
+        })
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resumeAudio() }
+        })
+    }
+
+    private func resumeAudio() {
+        guard isOn, !engine.isRunning else { return }
+        abandonPlayback()
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            try startEngine()
+            print("[handsfree] audio resumed")
+        } catch {
+            print("[handsfree] audio resume failed: \(error)")
+        }
+    }
+}
+
+@MainActor private final class HandsFreeFlag {
+    var isSet = false
+}
+
+@MainActor final class HandsFreeReplyFeed {
+    private var stream: HermesSpeakStream?
+    private var pending = ""
+    private var sent = ""
+    private(set) var sentCount = 0
+
+    func add(_ text: String) {
+        sent += text
+        sentCount += text.count
+        if let stream { stream.send(text: text) } else { pending += text }
+    }
+
+    static func heardEstimate(sent: Int, seconds: Double) -> Int {
+        min(sent, Int(seconds * 10))
+    }
+
+    static func audioFallsShort(sent: Int, seconds: Double) -> Bool {
+        Double(sent) > seconds * 20
+    }
+
+    var text: String { sent }
+
+    func unheard(after count: Int) -> String? {
+        Self.unheard(sent, after: count)
+    }
+
+    static func unheard(_ sent: String, after count: Int) -> String? {
+        let heard = sent.prefix(count)
+        let cut = heard.lastIndex { ".!?…:\n".contains($0) }.map { heard.index(after: $0) } ?? heard.startIndex
+        let rest = sent[cut...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return rest.isEmpty ? nil : rest
+    }
+
+    func attach(_ stream: HermesSpeakStream) {
+        self.stream = stream
+        if !pending.isEmpty { stream.send(text: pending) }
+        pending = ""
+    }
+}
+
+struct HandsFreeEcho: Equatable {
+    let text: String
+    let complete: Bool
+    let heard: Int
+
+    func isEcho(of transcript: String) -> Bool {
+        let said = Self.words(transcript)
+        guard said.count >= 3 else { return false }
+        let characters = Array(text)
+        let start = min(characters.count, max(0, heard - 150))
+        let end = min(characters.count, heard * 2 + 150)
+        let playing = Self.words(String(characters[start..<max(start, end)]))
+        let pairs = Set(zip(playing, playing.dropFirst()).map { "\($0) \($1)" })
+        let matched = zip(said, said.dropFirst()).filter { pairs.contains("\($0) \($1)") }.count
+        return Double(matched) >= Double(said.count - 1) * 0.6
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }
+            .map { $0.replacingOccurrences(of: "’", with: "'") }
+    }
+}
+
+struct HandsFreeWAVReader {
+    struct Read: Equatable {
+        var pcm = Data()
+        var sampleRate: Double?
+    }
+
+    private enum State: Equatable {
+        case first, raw, header(Data), data(remaining: Int?), afterData, failed
+    }
+
+    private static let headerLimit = 64 * 1024
+    private var state = State.first
+
+    var failed: Bool { state == .failed }
+
+    var isMidPiece: Bool {
+        switch state {
+        case .header: true
+        case .data(let remaining?): remaining > 0
+        default: false
+        }
+    }
+
+    mutating func fail() { state = .failed }
+
+    mutating func read(_ frame: Data) -> Read {
+        let frame = Data(frame)
+        if state != .raw, state != .failed, Self.startsWAV(frame) {
+            guard !isMidPiece else {
+                state = .failed
+                return Read()
+            }
+            state = .header(Data())
+        }
+        switch state {
+        case .first:
+            state = .raw
+            return Read(pcm: frame)
+        case .raw:
+            return Read(pcm: frame)
+        case .afterData, .failed:
+            return Read()
+        case .data:
+            return Read(pcm: takeData(frame))
+        case .header(let head):
+            return readHeader(head + frame)
+        }
+    }
+
+    private static func startsWAV(_ frame: Data) -> Bool {
+        let bytes = [UInt8](frame.prefix(12))
+        guard bytes.starts(with: Array("RIFF".utf8)) else { return false }
+        return bytes.count < 12 || Array(bytes[8..<12]) == Array("WAVE".utf8)
+    }
+
+    private mutating func takeData(_ bytes: Data) -> Data {
+        guard case .data(let remaining?) = state else { return bytes }
+        let taken = bytes.prefix(remaining)
+        state = taken.count == remaining ? .afterData : .data(remaining: remaining - taken.count)
+        return Data(taken)
+    }
+
+    private mutating func readHeader(_ head: Data) -> Read {
+        let bytes = [UInt8](head)
+        func field(_ offset: Int, _ size: Int) -> Int {
+            (0..<size).reduce(0) { $0 | Int(bytes[offset + $1]) << (8 * $1) }
+        }
+        var position = 12
+        var rate: Double?
+        while bytes.count >= position + 8 {
+            let id = String(decoding: bytes[position..<position + 4], as: UTF8.self)
+            let size = field(position + 4, 4)
+            if id == "fmt " {
+                guard bytes.count >= position + 24 else { break }
+                let encoding = field(position + 8, 2), channels = field(position + 10, 2)
+                let sampleRate = field(position + 12, 4), bits = field(position + 22, 2)
+                guard encoding == 1, channels == 1, bits == 16, sampleRate > 0 else {
+                    state = .failed
+                    return Read()
+                }
+                rate = Double(sampleRate)
+            } else if id == "data" {
+                guard rate != nil || Self.formatSeen(in: bytes, before: position) else {
+                    state = .failed
+                    return Read()
+                }
+                state = .data(remaining: size == 0 || size == 0xFFFF_FFFF ? nil : size)
+                let pcm = takeData(Data(bytes[(position + 8)...]))
+                return Read(pcm: pcm, sampleRate: rate ?? Self.rate(in: bytes))
+            }
+            position += 8 + size + (size & 1)
+        }
+        state = head.count > Self.headerLimit ? .failed : .header(head)
+        return Read()
+    }
+
+    private static func formatSeen(in bytes: [UInt8], before end: Int) -> Bool { rate(in: Array(bytes[..<end])) != nil }
+
+    private static func rate(in bytes: [UInt8]) -> Double? {
+        var position = 12
+        while bytes.count >= position + 24 {
+            let size = (0..<4).reduce(0) { $0 | Int(bytes[position + 4 + $1]) << (8 * $1) }
+            if Array(bytes[position..<position + 4]) == Array("fmt ".utf8) {
+                return Double((0..<4).reduce(0) { $0 | Int(bytes[position + 12 + $1]) << (8 * $1) })
+            }
+            position += 8 + size + (size & 1)
+        }
+        return nil
+    }
+}
+
+struct HandsFreePCM {
+    let format: AVAudioFormat
+    private var carry = Data()
+
+    init?(sampleRate: Double) {
+        guard sampleRate > 0, let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else { return nil }
+        self.format = format
+    }
+
+    mutating func buffer(appending chunk: Data) -> AVAudioPCMBuffer? {
+        carry.append(chunk)
+        let frames = carry.count / 2
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let samples = buffer.floatChannelData?[0] else { return nil }
+        carry.withUnsafeBytes { raw in
+            for frame in 0..<frames {
+                samples[frame] = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: frame * 2, as: Int16.self))) / 32_768
+            }
+        }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        carry = carry.count.isMultiple(of: 2) ? Data() : Data(carry.suffix(1))
+        return buffer
+    }
+}
+
+struct HandsFreeCue {
+    struct Note {
+        let hertz: Double
+        let seconds: Double
+    }
+
+    static let sampleRate = 24_000.0
+    static let failure = HandsFreeCue(notes: [Note(hertz: 660, seconds: 0.12), Note(hertz: 440, seconds: 0.18)], peak: 0.25, decays: false)
+    static let working = HandsFreeCue(notes: [Note(hertz: 587, seconds: 0.09)], peak: 0.07, decays: true)
+    static let voiceStart = HandsFreeCue(notes: [Note(hertz: 660, seconds: 0.05), Note(hertz: 880, seconds: 0.05)], peak: 0.1, decays: true)
+    static let voiceEnd = HandsFreeCue(notes: [Note(hertz: 880, seconds: 0.05), Note(hertz: 660, seconds: 0.05)], peak: 0.1, decays: true)
+    static let failureBuffer = failure.buffer()
+    static let workingBuffer = working.buffer()
+    static let voiceStartBuffer = voiceStart.buffer()
+    static let voiceEndBuffer = voiceEnd.buffer()
+
+    let notes: [Note]
+    let peak: Float
+    let decays: Bool
+
+    func samples() -> [Float] {
+        let fade = Int(Self.sampleRate * 0.008)
+        return notes.flatMap { note -> [Float] in
+            let count = Int(Self.sampleRate * note.seconds)
+            return (0..<count).map { frame in
+                let edge = min(frame, count - 1 - frame)
+                let ramp = min(1, Double(edge) / Double(fade))
+                let decay = decays ? exp(-3 * Double(frame) / Double(count)) : 1
+                let tone = sin(2 * Double.pi * note.hertz * Double(frame) / Self.sampleRate)
+                return peak * Float(ramp * decay * tone)
+            }
+        }
+    }
+
+    private func buffer() -> AVAudioPCMBuffer? {
+        let samples = samples()
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let channel = buffer.floatChannelData?[0] else { return nil }
+        for (index, sample) in samples.enumerated() { channel[index] = sample }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        return buffer
+    }
+
+    static func workingCueIsDue(toolStarted: Bool, sinceCue: TimeInterval?, sinceSent: TimeInterval) -> Bool {
+        guard let sinceCue else { return toolStarted || sinceSent >= 5 }
+        return sinceCue >= (toolStarted ? 3 : 5)
+    }
+}
+
+@MainActor
+private final class HandsFreePlaybackDone {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(_ continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = continuation
+    }
+
+    func finish() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+final class HandsFreeCapture: @unchecked Sendable {
+    enum Outcome { case speech([AVAudioPCMBuffer]), cancelled }
+
+    private static let prerollBuffers = 8
+    private let lock = NSLock()
+    private var armed = false
+    private var result: Outcome?
+    private var continuation: CheckedContinuation<Outcome, Never>?
+    private var onSpeechStart: (@Sendable () -> Void)?
+    private var onVoice: (@Sendable () -> Void)?
+    private var voiceAnnounced = false
+    private var mode = HandsFreeListening.forRequest
+    private var speechStartedAt: Date?
+    private var detector = HandsFreeSilenceDetector(.forRequest)
+    private let voice = HandsFreeVoiceClassifier()
+    private var preroll: [AVAudioPCMBuffer] = []
+    private var take: [AVAudioPCMBuffer] = []
+
+    func arm(_ mode: HandsFreeListening, onSpeechStart: (@Sendable () -> Void)?) {
+        lock.withLock {
+            armed = true
+            result = nil
+            self.onSpeechStart = onSpeechStart
+            self.mode = mode
+            restartTake()
+        }
+    }
+
+    private func restartTake() {
+        detector = HandsFreeSilenceDetector(mode)
+        speechStartedAt = nil
+        voiceAnnounced = false
+        preroll = []
+        take = []
+    }
+
+    func onVoiceStart(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { onVoice = handler }
+    }
+
+    private func voiceConfirmed() -> Bool {
+        guard let speechStartedAt else { return false }
+        return voice.heardVoice(since: speechStartedAt.addingTimeInterval(-1.5))
+    }
+
+    func endBargeIn() {
+        lock.withLock {
+            guard armed else { return }
+            onSpeechStart = nil
+            mode = .forRequest
+            if !detector.heardSpeech { detector = HandsFreeSilenceDetector(.forRequest) }
+        }
+    }
+
+    func outcome() async -> Outcome {
+        await withCheckedContinuation { continuation in
+            let ready: Outcome? = lock.withLock {
+                if let result {
+                    self.result = nil
+                    return result
+                }
+                self.continuation?.resume(returning: .cancelled)
+                self.continuation = continuation
+                return nil
+            }
+            if let ready { continuation.resume(returning: ready) }
+        }
+    }
+
+    func cancel() { finish(.cancelled) }
+
+    func push(_ buffer: AVAudioPCMBuffer) {
+        let decibels = Self.decibels(of: buffer)
+        let now = Date()
+        typealias Callback = (@Sendable () -> Void)?
+        let (verdict, speechStarted, voiceStarted): (HandsFreeSilenceDetector.Verdict?, Callback, Callback) = lock.withLock {
+            guard armed, let copy = Self.copy(buffer) else { return (nil, nil, nil) }
+            voice.analyze(copy)
+            var verdict = detector.push(decibels: decibels, now: now)
+            if detector.heardSpeech {
+                if speechStartedAt == nil { speechStartedAt = now }
+                take.append(copy)
+            } else {
+                preroll.append(copy)
+                if preroll.count > Self.prerollBuffers { preroll.removeFirst() }
+            }
+            if verdict == .endOfSpeech, !voiceConfirmed() {
+                print("[handsfree] ignored a sound that was not a voice")
+                restartTake()
+                verdict = .keepListening
+            }
+            let confirmed = detector.heardSpeech && voiceConfirmed()
+            let voiceStarted = confirmed && !voiceAnnounced ? onVoice : nil
+            if confirmed { voiceAnnounced = true }
+            guard let onSpeechStart, confirmed else { return (verdict, nil, voiceStarted) }
+            self.onSpeechStart = nil
+            return (verdict, onSpeechStart, voiceStarted)
+        }
+        speechStarted?()
+        voiceStarted?()
+        switch verdict {
+        case .endOfSpeech?: finish(.speech(lock.withLock { preroll + take }))
+        case .keepListening?, nil: break
+        }
+    }
+
+    private func finish(_ outcome: Outcome) {
+        let waiting: CheckedContinuation<Outcome, Never>? = lock.withLock {
+            armed = false
+            onSpeechStart = nil
+            if let continuation {
+                self.continuation = nil
+                return continuation
+            }
+            result = outcome
+            return nil
+        }
+        waiting?.resume(returning: outcome)
+    }
+
+    private static func decibels(of buffer: AVAudioPCMBuffer) -> Float? {
+        guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return nil }
+        var sum: Float = 0
+        for index in 0..<Int(buffer.frameLength) { sum += samples[index] * samples[index] }
+        let rms = (sum / Float(buffer.frameLength)).squareRoot()
+        return rms > 0 ? 20 * log10(rms) : -160
+    }
+
+    private static func copy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let source = buffer.floatChannelData,
+              let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength),
+              let target = copy.floatChannelData else { return nil }
+        copy.frameLength = buffer.frameLength
+        let channels = buffer.format.isInterleaved ? 1 : Int(buffer.format.channelCount)
+        let samples = Int(buffer.frameLength) * (buffer.format.isInterleaved ? Int(buffer.format.channelCount) : 1)
+        for channel in 0..<channels { target[channel].update(from: source[channel], count: samples) }
+        return copy
+    }
+
+    static func m4a(from buffers: [AVAudioPCMBuffer]) throws -> Data {
+        guard let format = buffers.first?.format else { return Data() }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("handsfree-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: format.sampleRate,
+                AVNumberOfChannelsKey: format.channelCount,
+                AVEncoderBitRateKey: 64_000,
+            ], commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+            for buffer in buffers { try file.write(from: buffer) }
+        }
+        return try Data(contentsOf: url)
+    }
+}
+
+enum HandsFreeListening { case forRequest, overReply, whileWorking }
+
+struct HandsFreeSilenceDetector {
+    enum Verdict { case keepListening, endOfSpeech }
+
+    static let speakingDecibels: Float = -40
+    static let pauseAfterSpeech: TimeInterval = 1.4
+    static let longestTake: TimeInterval = 30
+
+    let speechDecibels: Float
+    let onset: TimeInterval
+
+    private var firstSpeechAt: Date?
+    private var loudSince: Date?
+    private var lastSpeechAt: Date?
+    var heardSpeech: Bool { lastSpeechAt != nil }
+
+    init(_ mode: HandsFreeListening) {
+        speechDecibels = mode == .overReply ? -30 : Self.speakingDecibels
+        onset = mode == .overReply ? 0.35 : 0.1
+    }
+
+    mutating func push(decibels: Float?, now: Date) -> Verdict {
+        let threshold = heardSpeech ? Self.speakingDecibels : speechDecibels
+        let loud = decibels.map { $0.isFinite && $0 > threshold } ?? false
+        if loud {
+            if loudSince == nil { loudSince = now }
+            if heardSpeech || now.timeIntervalSince(loudSince ?? now) >= onset { lastSpeechAt = now }
+        } else {
+            loudSince = nil
+        }
+        if let lastSpeechAt {
+            if firstSpeechAt == nil { firstSpeechAt = now }
+            let tooLong = now.timeIntervalSince(firstSpeechAt ?? now) >= Self.longestTake
+            return tooLong || now.timeIntervalSince(lastSpeechAt) >= Self.pauseAfterSpeech ? .endOfSpeech : .keepListening
+        }
+        return .keepListening
+    }
+}
+
+final class HandsFreeVoiceClassifier: NSObject, SNResultsObserving, @unchecked Sendable {
+    private static let voiceLabels: Set<String> = ["speech", "whispering", "shout", "yell"]
+    private static let minimumConfidence = 0.5
+
+    private let queue = DispatchQueue(label: "handsfree.voice-classifier")
+    private let lock = NSLock()
+    private var unavailable = false
+    private var lastVoiceAt: Date?
+    private var analyzer: SNAudioStreamAnalyzer?
+    private var format: AVAudioFormat?
+    private var framePosition: AVAudioFramePosition = 0
+
+    func analyze(_ buffer: AVAudioPCMBuffer) {
+        queue.async { [self] in
+            if format != buffer.format { start(with: buffer.format) }
+            guard let analyzer else { return }
+            analyzer.analyze(buffer, atAudioFramePosition: framePosition)
+            framePosition += AVAudioFramePosition(buffer.frameLength)
+        }
+    }
+
+    func heardVoice(since date: Date) -> Bool {
+        lock.withLock { unavailable || (lastVoiceAt.map { $0 >= date } ?? false) }
+    }
+
+    private func start(with format: AVAudioFormat) {
+        self.format = format
+        framePosition = 0
+        lock.withLock { unavailable = false }
+        let analyzer = SNAudioStreamAnalyzer(format: format)
+        do {
+            let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+            if let shortest = Self.shortestWindow(request.windowDurationConstraint) {
+                request.windowDuration = shortest
+            }
+            request.overlapFactor = 0.75
+            try analyzer.add(request, withObserver: self)
+            self.analyzer = analyzer
+        } catch {
+            print("[handsfree] voice classifier unavailable: \(error)")
+            self.analyzer = nil
+            lock.withLock { unavailable = true }
+        }
+    }
+
+    private static func shortestWindow(_ constraint: SNTimeDurationConstraint) -> CMTime? {
+        switch constraint {
+        case .enumeratedDurations(let durations):
+            return durations.min()
+        case .durationRange(let range):
+            return range.start
+        @unknown default:
+            return nil
+        }
+    }
+
+    func request(_ request: SNRequest, didProduce result: SNResult) {
+        guard let result = result as? SNClassificationResult,
+              result.classifications.contains(where: {
+                  Self.voiceLabels.contains($0.identifier) && $0.confidence >= Self.minimumConfidence
+              }) else { return }
+        lock.withLock { lastVoiceAt = Date() }
+    }
+
+    func request(_ request: SNRequest, didFailWithError error: Error) {
+        print("[handsfree] voice classifier failed: \(error)")
+        lock.withLock { unavailable = true }
     }
 }

@@ -52,7 +52,7 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
         let userInfo = notification.request.content.userInfo
         Task { @MainActor in
             completionHandler(PushPresence.presentation(
-                userInfo: userInfo, viewer: PushPresence.shared.viewer, pairings: Self.configuredPairings() ?? [:]))
+                userInfo: userInfo, viewer: PushPresence.shared.viewer, call: PushPresence.shared.call, pairings: Self.configuredPairings() ?? [:]))
         }
     }
 

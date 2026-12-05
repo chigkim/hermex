@@ -795,11 +795,12 @@ enum ResponseCompletionNotificationService {
         sceneIsActive: Bool,
         isCurrent: @MainActor () -> Bool = { true },
         isPushPaired: @MainActor (URL) -> Bool = { @MainActor in PushRegistrar.shared?.pairing(for: $0) != nil },
+        isInCall: @MainActor (URL, String?) -> Bool = { @MainActor in PushPresence.shared.quiets(server: $0, sessionID: $1) },
         scheduler: any ResponseCompletionNotificationScheduling = UserNotificationResponseCompletionScheduler()
     ) async -> Bool {
         let status = await authorizationStatus(scheduler: scheduler)
         guard isCurrent() else { return false }
-        if isPushPaired(server) { return false }
+        if isPushPaired(server) || (outcome == .completed && isInCall(server, sessionID)) { return false }
         guard ResponseCompletionNotificationPolicy.shouldSchedule(
             preferenceEnabled: preferenceEnabled,
             authorizationStatus: status,

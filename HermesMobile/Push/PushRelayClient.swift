@@ -3,13 +3,21 @@ import Foundation
 import OSLog
 
 @MainActor protocol PushRelayRegistering {
-    func registerDevice(token: String, identity: PushBuildIdentity, pairing: PushPairing) async throws
+    func registerDevice(token: String, identity: PushBuildIdentity, pairing: PushPairing,
+                        lease: PushPresenceLease?) async throws
     func deleteDevice(token: String, pairing: PushPairing) async throws
 }
 
 @MainActor protocol PushActivityRelaying {
     func registerActivity(token: String, sessionID: String, deviceToken: String, pairing: PushPairing) async throws
     func deleteActivity(sessionID: String, deviceToken: String, pairing: PushPairing) async throws
+}
+
+struct PushPresenceLease: Equatable, Sendable {
+    static let seconds = 120
+
+    let sessionID: String
+    let until: Int
 }
 
 enum PushRelayError: Error, Equatable {
@@ -34,13 +42,14 @@ enum PushRelayTestOutcome: Equatable {
         self.session = session
     }
 
-    func registerDevice(token: String, identity: PushBuildIdentity, pairing: PushPairing) async throws {
+    func registerDevice(token: String, identity: PushBuildIdentity, pairing: PushPairing,
+                        lease: PushPresenceLease?) async throws {
         var request = URLRequest(url: try Self.devicesURL(pairing: pairing))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(
             DeviceRegistration(deviceToken: token, bundleID: identity.bundleID, environment: identity.environment,
-                               prefs: pairing.effectivePreferences)
+                               prefs: RelayPreferences(preferences: pairing.effectivePreferences, lease: lease))
         )
         try await send(request, describedAs: "register")
     }
@@ -132,12 +141,30 @@ enum PushRelayTestOutcome: Equatable {
         let deviceToken: String
         let bundleID: String
         let environment: PushEnvironment
-        let prefs: PushPreferences
+        let prefs: RelayPreferences
 
         enum CodingKeys: String, CodingKey {
             case deviceToken = "device_token"
             case bundleID = "bundle_id"
             case environment, prefs
+        }
+    }
+
+    private struct RelayPreferences: Encodable {
+        let preferences: PushPreferences
+        let lease: PushPresenceLease?
+
+        enum CodingKeys: String, CodingKey {
+            case activeSessionID = "active_session_id"
+            case activeUntil = "active_until"
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try preferences.encode(to: encoder)
+            guard let lease else { return }
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(lease.sessionID, forKey: .activeSessionID)
+            try container.encode(lease.until, forKey: .activeUntil)
         }
     }
 

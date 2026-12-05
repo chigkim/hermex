@@ -572,6 +572,7 @@ struct ChatView: View {
             chipFilePaths: viewModel.fileChipPaths,
             botMentions: viewModel.hermesBotChat?.mentions,
             mentionAvatars: viewModel.hermesBotChat?.settings.avatars ?? [:],
+            offersHandsFree: isHermesSession,
             filePathSearch: viewModel.filePathSearch,
             uploadAttachmentErrorMessage: viewModel.uploadAttachmentErrorMessage,
             steerFailure: viewModel.steerFailureMessage.map { message in
@@ -1096,6 +1097,7 @@ struct ChatView: View {
                 activeStreamStatusRefreshTask?.cancel()
                 activeStreamStatusRefreshTask = nil
                 if chatLeft {
+                    HandsFreeVoice.shared.chatClosed(handsFreeChatID)
                     viewModel.cancelPastedTextStaging()
                     viewModel.stopListening()
                     viewModel.suspendStreamForNavigation()
@@ -1113,6 +1115,7 @@ struct ChatView: View {
                 }
                 viewModel.protectDraftAttachments(for: draftKey)
                 isOnScreen = true
+                registerHandsFreeCall()
                 ScreenShortcut.shared.offer(screenShortcut, from: viewID)
                 gitAvailabilityViewModel.resumePullRequestReads()
                 appearanceTask?.cancel()
@@ -3336,6 +3339,33 @@ struct ChatView: View {
         viewModel.appendPendingAttachments(queued.flatMap(\.attachments))
     }
 
+    private var handsFreeChatID: String { viewID.uuidString }
+
+    private func registerHandsFreeCall() {
+        let transcribe = hermesTranscriber ?? viewModel.client.dictationTranscriber
+        let chatID = handsFreeChatID
+        viewModel.isInHandsFreeCall = { HandsFreeVoice.shared.isInCall(chatID) }
+        HandsFreeVoice.shared.register(HandsFreeVoice.Hooks(
+            chatID: handsFreeChatID,
+            transcribe: transcribe,
+            send: { text, interrupted in
+                prepareTranscriptForExplicitSend()
+                let sent = await viewModel.sendSpoken(text, interrupted: interrupted)
+                if let lastError = viewModel.lastError { onAPIError(lastError) }
+                return sent
+            },
+            stopReply: { await viewModel.stopReplyForHandsFree() },
+            isReplying: { viewModel.isReplyingForHandsFree },
+            latestReply: { viewModel.handsFreeLatestReply() },
+            speech: { try await viewModel.handsFreeSpeech(for: $0) },
+            openSpeechStream: { try await viewModel.handsFreeSpeakStream() },
+            forwardReplyText: { viewModel.handsFreeReplyText = $0 },
+            presence: { viewModel.pushPresence },
+            toolStarts: { viewModel.handsFreeToolStarts },
+            isCompacting: { viewModel.isCompacting }
+        ))
+    }
+
     private func flushDraftsBestEffort() {
         Task {
             try? await draftStore.flush()
@@ -3717,7 +3747,9 @@ struct ChatView: View {
 
         switch phase {
         case .background:
-            if isHermesSession {
+            if HandsFreeVoice.shared.isOn {
+                break
+            } else if isHermesSession {
                 viewModel.suspendStreamForBackground()
             } else if viewModel.activeStreamID != nil {
                 beginResponseCompletionBackgroundTask()

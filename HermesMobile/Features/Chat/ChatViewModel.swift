@@ -262,6 +262,9 @@ final class ChatViewModel {
     private(set) var displayedTranscriptMessages: [TranscriptMessage] = []
     private(set) var transcriptStructureRevision = 0
     @ObservationIgnored private var patchesStreamingReplyInPlace = false
+    @ObservationIgnored var handsFreeReplyText: ((String) -> Void)?
+    @ObservationIgnored private(set) var handsFreeToolStarts = 0
+    @ObservationIgnored var isInHandsFreeCall: () -> Bool = { false }
     private(set) var isLoading = false
     private(set) var isLoadingOlderMessages = false
     private(set) var isStartingChat = false
@@ -2879,14 +2882,16 @@ final class ChatViewModel {
         to hermes: HermesChatTurnCoordinator,
         shown: String? = nil,
         waitingOwner: Int? = nil,
-        delivering: Int? = nil
+        delivering: Int? = nil,
+        includesStagedFiles: Bool = true
     ) async -> ChatSendOutcome {
         guard delivering != nil || !isHoldingWaitingSend else {
             sendErrorMessage = String(localized: "Reconnect to the server to send a message.")
             return .kept
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let files = mode.startsTurn && shown == nil && delivering == nil ? attachmentCoordinator.pendingAttachments : []
+        let files = includesStagedFiles && mode.startsTurn && shown == nil && delivering == nil
+            ? attachmentCoordinator.pendingAttachments : []
         guard !text.isEmpty || !files.isEmpty, !isHermesSubmissionUncertain else { return .kept }
         sendErrorMessage = nil
         lastError = nil
@@ -7530,12 +7535,14 @@ extension ChatViewModel: ChatStreamCoordinatorDelegate {
 
     @discardableResult
     func streamCoordinatorAppendToken(_ text: String) -> Bool {
-        appendAssistantToken(text)
+        handsFreeReplyText?(text)
+        return appendAssistantToken(text)
     }
 
     @discardableResult
     func streamCoordinatorAppendInterimAssistant(_ payload: InterimAssistantStreamEvent) -> Bool {
-        appendInterimAssistant(payload)
+        if payload.alreadyStreamed != true, let text = payload.text { handsFreeReplyText?(text + "\n") }
+        return appendInterimAssistant(payload)
     }
 
     @discardableResult
@@ -7545,7 +7552,9 @@ extension ChatViewModel: ChatStreamCoordinatorDelegate {
 
     @discardableResult
     func streamCoordinatorAppendToolCall(_ payload: ToolStreamEvent) -> Bool {
-        appendToolCall(payload)
+        let appended = appendToolCall(payload)
+        if appended { handsFreeToolStarts += 1 }
+        return appended
     }
 
     @discardableResult
@@ -7660,6 +7669,7 @@ extension ChatViewModel: HermesChatTurnDelegate {
         let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         let shown = streamingAssistantMessageID.flatMap { id in messages.first { $0.messageId == id }?.content } ?? ""
         guard !text.isEmpty, !shown.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(text) else { return }
+        handsFreeReplyText?(text + "\n")
         appendInterimAssistant(InterimAssistantStreamEvent(text: text, alreadyStreamed: false))
         flushPendingStreamingContent()
     }
@@ -7929,6 +7939,8 @@ extension ChatViewModel: HermesChatTurnDelegate {
     func hermesRequestDidFail(_ message: String) {
         sendErrorMessage = message
     }
+
+    var hermesAnswersQuestionsAloud: Bool { isInHandsFreeCall() }
 
     func hermesBackgroundDidChange(_ task: HermesBackgroundTask) {
         let id = Self.hermesBackgroundCardPrefix + task.id
@@ -8783,5 +8795,43 @@ final class ListenAudioSessionController: ListenAudioSessionControlling {
             false,
             options: ListenAudioSessionConfiguration.deactivationOptions
         )
+    }
+}
+
+extension ChatViewModel {
+    var isReplyingForHandsFree: Bool { activeStreamID != nil }
+
+    func handsFreeLatestReply() -> HandsFreeVoice.Reply? {
+        guard let userIndex = messages.lastIndex(where: { $0.role == "user" }) else { return nil }
+        for index in messages.indices.reversed() where index > userIndex && messages[index].role == "assistant" {
+            if let text = actionContext(for: messages[index], visibleIndex: index)?.listenText,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return HandsFreeVoice.Reply(id: messages[index].id, text: text)
+            }
+        }
+        return nil
+    }
+
+    func handsFreeSpeech(for text: String) async throws -> Data? {
+        try await synthesizeListenAudio(text)
+    }
+
+    func stopReplyForHandsFree() async {
+        guard activeStreamID != nil, await cancelActiveStream() else { return }
+        let started = Date()
+        while activeStreamID != nil, Date().timeIntervalSince(started) < 10 {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+    }
+
+    func sendSpoken(_ text: String, interrupted: Bool) async -> Bool {
+        guard let hermesTurn, activeStreamID == nil, !isViewingCachedData, !isClearingConversation else { return false }
+        hermesTurn.nextSpokenTurn = .init(interrupted: interrupted)
+        defer { hermesTurn.nextSpokenTurn = nil }
+        return await submitHermesPrompt(text, mode: .send, to: hermesTurn, includesStagedFiles: false) == .started
+    }
+
+    func handsFreeSpeakStream() async throws -> HermesSpeakStream? {
+        try await hermesTurn?.openSpeakStream()
     }
 }

@@ -348,7 +348,8 @@ private final class MemoryPairingStore: PushPairingStoring {
 @MainActor
 private final class CountingRelay: PushRelayRegistering {
     private(set) var calls = 0
-    func registerDevice(token: String, identity: PushBuildIdentity, pairing: PushPairing) async throws { calls += 1 }
+    func registerDevice(token: String, identity: PushBuildIdentity, pairing: PushPairing,
+                        lease: PushPresenceLease?) async throws { calls += 1 }
     func deleteDevice(token: String, pairing: PushPairing) async throws { calls += 1 }
 }
 

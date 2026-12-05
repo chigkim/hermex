@@ -202,6 +202,7 @@ struct MessageComposerView: View {
     let chipFilePaths: Set<String>
     var botMentions: BotMentions? = nil
     var mentionAvatars: [String: UIImage] = [:]
+    var offersHandsFree = false
     let filePathSearch: ComposerFilePathSearch
     let uploadAttachmentErrorMessage: String?
     let steerFailure: ComposerRetryableStatus?
@@ -285,6 +286,7 @@ struct MessageComposerView: View {
     @State private var presentFilesAfterMediaPickerDismisses = false
     @State private var showFileImporter = false
     @State private var voiceInput = ComposerVoiceInputController()
+    @State private var handsFree = HandsFreeVoice.shared
     @State private var restoresFocusAfterDictation = false
     @State private var voiceNoteRecorder = ComposerVoiceNoteRecorder()
     @State private var voiceNoteCancelArmed = false
@@ -630,7 +632,7 @@ struct MessageComposerView: View {
             await onCompleteHostSlashArgument(hostSlashArgumentText)
         }
         .task(id: AppLock.shared.isLocked) {
-            if AppLock.shared.isLocked { voiceInput.suspend() }
+            if AppLock.shared.isLocked { voiceInput.suspend(); handsFree.stop() }
             else if scenePhase == .active { voiceInput.resume() }
             autoStartVoiceInputIfNeeded()
         }
@@ -886,6 +888,8 @@ struct MessageComposerView: View {
                         modelEffortControl(showsTitle: false)
                     }
 
+                    if offersHandsFree { handsFreeButton }
+
                     voiceControlButton
 
                     actionButton
@@ -908,6 +912,8 @@ struct MessageComposerView: View {
             }
 
             Spacer(minLength: 0)
+
+            if offersHandsFree { handsFreeButton }
 
             voiceControlButton
 
@@ -986,6 +992,44 @@ struct MessageComposerView: View {
             finishBackground: finish.background,
             finishForeground: finish.foreground
         )
+    }
+
+    private var handsFreeButton: some View {
+        Button {
+            if voiceInput.isListening { voiceInput.cancel() }
+            handsFree.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: handsFreeSymbol)
+                    .symbolEffect(.pulse, isActive: !reduceMotion && handsFree.phase == .listening)
+                Text(handsFree.isOn ? "End" : "Call")
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(handsFree.isOn ? Color.accentColor : metaControlColor)
+            .padding(.horizontal, 6)
+            .frame(height: circleSize)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(voiceNoteRecorder.state != .idle || (!handsFree.isOn && handsFree.holdsMicrophone))
+        .accessibilityLabel(handsFree.isOn ? "End Call" : "Call")
+        .alert("Call", isPresented: Binding(
+            get: { handsFree.lastError != nil },
+            set: { if !$0 { handsFree.clearError() } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(handsFree.lastError ?? "")
+        }
+    }
+
+    private var handsFreeSymbol: String {
+        switch handsFree.phase {
+        case .off: "phone.fill"
+        case .listening: "waveform"
+        case .transcribing, .thinking: "ellipsis"
+        case .speaking: "speaker.wave.2.fill"
+        }
     }
 
     private var voiceControlButton: some View {
@@ -1396,6 +1440,7 @@ struct MessageComposerView: View {
         }
 
         return holdsHostControls
+            || handsFree.holdsMicrophone
             || isSending
             || isCompressingSession
             || isWaitingForStream
@@ -1405,7 +1450,8 @@ struct MessageComposerView: View {
     }
 
     private var isVoiceNoteRecordingDisabled: Bool {
-        !showsSessionControls
+        handsFree.holdsMicrophone
+            || !showsSessionControls
             || holdsHostControls
             || isSending
             || isSendingVoiceNote

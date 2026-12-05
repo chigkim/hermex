@@ -60,6 +60,7 @@ enum PushRegistrarError: Error, Equatable {
     private var currentToken: String?
     private var pendingLaunchRefresh = false
     private var tokenWaiters: [CheckedContinuation<String, any Error>] = []
+    private var presenceLease: (server: URL, lease: PushPresenceLease)?
 
     convenience init(store: any PushPairingStoring) {
         self.init(
@@ -104,7 +105,7 @@ enum PushRegistrarError: Error, Equatable {
             }
         }
         try await enqueueRegistrationWork { [self] in
-            try await relay.registerDevice(token: token, identity: identity, pairing: pairing)
+            try await relay.registerDevice(token: token, identity: identity, pairing: pairing, lease: lease(for: pairing))
 
             var stored = pairing
             stored.registeredToken = token
@@ -150,6 +151,26 @@ enum PushRegistrarError: Error, Equatable {
         guard enablesInFlight.isEmpty, (try? store.allPairings())?.isEmpty == true else { return }
         remoteNotifications.unregisterForRemoteNotifications()
         currentToken = nil
+    }
+
+    func setPresenceLease(sessionID: String?, on server: URL) async {
+        let previous = presenceLease?.server
+        presenceLease = sessionID.map {
+            (server, PushPresenceLease(sessionID: $0, until: Int(Date().timeIntervalSince1970) + PushPresenceLease.seconds))
+        }
+        for target in Set([server] + [previous].compactMap { $0 }) {
+            try? await enqueueRegistrationWork { [self] in
+                guard let identity, let pairing = try store.pairing(for: target),
+                      let token = pairing.registeredToken else { return }
+                try await relay.registerDevice(token: token, identity: identity, pairing: pairing, lease: lease(for: pairing))
+            }
+        }
+    }
+
+    private func lease(for pairing: PushPairing) -> PushPresenceLease? {
+        guard let presenceLease, let leased = try? store.pairing(for: presenceLease.server),
+              leased.installKey == pairing.installKey, leased.relayURL == pairing.relayURL else { return nil }
+        return presenceLease.lease
     }
 
     func pairing(for server: URL) -> PushPairing? {
@@ -203,7 +224,7 @@ enum PushRegistrarError: Error, Equatable {
             updated.preferences = preferences
             updated.preferencesNeedSync = nil
             do {
-                try await relay.registerDevice(token: token, identity: identity, pairing: updated)
+                try await relay.registerDevice(token: token, identity: identity, pairing: updated, lease: lease(for: updated))
                 guard isStillPaired(original, for: server) else {
                     throw PushRegistrarError.pairingChanged
                 }
@@ -214,7 +235,7 @@ enum PushRegistrarError: Error, Equatable {
                     var restored = original
                     restored.preferencesNeedSync = nil
                     do {
-                        try await relay.registerDevice(token: token, identity: identity, pairing: restored)
+                        try await relay.registerDevice(token: token, identity: identity, pairing: restored, lease: lease(for: restored))
                         if isStillPaired(original, for: server) {
                             try store.save(restored, for: server)
                         }
@@ -279,7 +300,7 @@ enum PushRegistrarError: Error, Equatable {
         for server in pairings.keys {
             guard let pairing = try? store.pairing(for: server) else { continue }
             do {
-                try await relay.registerDevice(token: token, identity: identity, pairing: pairing)
+                try await relay.registerDevice(token: token, identity: identity, pairing: pairing, lease: lease(for: pairing))
                 guard isStillPaired(pairing, for: server) else {
                     await retire(token: token, of: pairing, removedFrom: server)
                     continue

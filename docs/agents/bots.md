@@ -2664,7 +2664,4 @@ otherwise show none, approvals included. `PushPresence` records the conversation
 screen (a webui session ID, or a Hermes session's current stored key) and, when that server's
 "Quiet the Open Chat" preference is on (the default), hides its pushes except
 `approval`, `clarify`, `input` and `turn_error`. The preference travels to the relay as
-`presence_suppression`, but the app never sends the relay's `active_session_id` /
-`active_until` lease: the app knows exactly what is on screen, and a lease would keep
-muting replies for up to two minutes after the user leaves. Local completion alerts are
-still never shown in the foreground.
+`presence_suppression`. The app sends the relay's `active_session_id` / `active_until` lease only during a hands-free call, for the call's session, renewed every minute and ended when the call ends (ADR 0181); for the chat on screen it sends none, because the app knows exactly what is on screen and a lease would keep muting replies for up to two minutes after the user leaves. Local completion alerts are still never shown in the foreground.

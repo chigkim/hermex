@@ -24,6 +24,7 @@ enum HermesREST: Equatable, Sendable {
     case profilesActive
     case ticket
     case profileTicket(profile: String)
+    case socketTicket(socket: String)
     case deleteProfile(name: String)
     case uploadImage(profile: String, filename: String, dataURL: String)
     case transcribe(profile: String, dataURL: String, mimeType: String)
@@ -170,6 +171,12 @@ enum HermesREST: Equatable, Sendable {
             guard var parts = URLComponents(url: base.appendingPathComponent("api/webapp/socket-ticket"),
                                             resolvingAgainstBaseURL: false) else { throw BotFailure.invalidAddress }
             parts.queryItems = [URLQueryItem(name: "socket", value: "gateway"), URLQueryItem(name: "profile", value: profile)]
+            guard let url = parts.url else { throw BotFailure.invalidAddress }
+            return try Self.send("POST", url, [:])
+        case .socketTicket(let socket):
+            guard var parts = URLComponents(url: base.appendingPathComponent("api/webapp/socket-ticket"),
+                                            resolvingAgainstBaseURL: false) else { throw BotFailure.invalidAddress }
+            parts.queryItems = [URLQueryItem(name: "socket", value: socket)]
             guard let url = parts.url else { throw BotFailure.invalidAddress }
             return try Self.send("POST", url, [:])
         case .deleteProfile(let name):
@@ -542,6 +549,20 @@ enum HermesREST: Equatable, Sendable {
             request.setValue("hermes-gateway-v1, hermes-gateway-ticket." + ticket, forHTTPHeaderField: "Sec-WebSocket-Protocol")
         }
         return request
+    }
+
+    static func speakStreamUpgrade(base: URL, profile: String, pass: UpgradePass) throws -> URLRequest {
+        guard var parts = URLComponents(url: base.appendingPathComponent("api/audio/speak-stream"),
+                                        resolvingAgainstBaseURL: false)
+        else { throw BotFailure.invalidAddress }
+        parts.scheme = base.scheme == "https" ? "wss" : "ws"
+        let credential = switch pass {
+        case .ticket(let ticket): URLQueryItem(name: "ticket", value: ticket)
+        case .pageToken(let token): URLQueryItem(name: "token", value: token)
+        }
+        parts.queryItems = (profile.isEmpty ? [] : [URLQueryItem(name: "profile", value: profile)]) + [credential]
+        guard let url = parts.url else { throw BotFailure.invalidAddress }
+        return URLRequest(url: url)
     }
 
     static func kanbanEventsUpgrade(base: URL, board: String, since: Int, pass: UpgradePass) throws -> URLRequest {

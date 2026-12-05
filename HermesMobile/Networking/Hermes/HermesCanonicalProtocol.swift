@@ -1,16 +1,19 @@
 import Foundation
 
 extension HermesCall {
-    func canonicalParams(_ legacy: [String: BotJSON]) -> [String: BotJSON] {
+    func canonicalParams(_ legacy: [String: BotJSON], hostVersion: String? = nil) -> [String: BotJSON] {
         var params = legacy
         switch self {
         case .sessionResume, .sessionDraft: params["close_on_disconnect"] = nil
         case .sessionEventsSince(let profile, _, _, let replayEpoch):
             params["profile"] = .string(profile)
             if let replayEpoch { params["replay_epoch"] = .string(replayEpoch) }
-        case .promptSubmit(_, _, let fence, _, _):
+        case .promptSubmit(_, let text, let fence, _, _, let spoken):
             params["submission_id"] = .string(UUID().uuidString)
             if let fence { params["profile"] = .string(fence.profile) }
+            if let spoken, HermesCompatibility.supportsSpokenTurns(hostVersion) {
+                params.merge(spoken.params(text: text)) { $1 }
+            }
         case .sessionSteer(_, _, let fence?), .sessionRedirect(_, _, let fence?), .sessionInterrupt(_, let fence?):
             params.merge(fence.params) { $1 }
         case .approvalRespond(_, let promptID, _, let fence?):
