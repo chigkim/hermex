@@ -203,6 +203,7 @@ struct MessageComposerView: View {
     var botMentions: BotMentions? = nil
     var mentionAvatars: [String: UIImage] = [:]
     var offersHandsFree = false
+    var callMagicTap: CallMagicTapHandle? = nil
     let filePathSearch: ComposerFilePathSearch
     let uploadAttachmentErrorMessage: String?
     let steerFailure: ComposerRetryableStatus?
@@ -681,7 +682,7 @@ struct MessageComposerView: View {
 
     var body: some View {
         composerWithLifecycle
-        .modifier(CallMagicTap(isEnabled: offersHandsFree) { if canToggleCall { toggleCall() } })
+        .onAppear { callMagicTap?.toggle = { if canToggleCall { toggleCall() } } }
         .sheet(isPresented: isModelSettingsPresented, onDismiss: restoreFocusAfterPresentationIfNeeded) {
             modelSettingsSheet
         }
@@ -1763,13 +1764,17 @@ struct MessageComposerView: View {
     }
 }
 
-private struct CallMagicTap: ViewModifier {
-    let isEnabled: Bool
-    let action: () -> Void
+@MainActor
+final class CallMagicTapHandle {
+    var toggle: (() -> Void)?
+}
+
+struct CallMagicTap: ViewModifier {
+    let handle: CallMagicTapHandle?
 
     func body(content: Content) -> some View {
-        if isEnabled {
-            content.accessibilityAction(.magicTap, action)
+        if let handle {
+            content.accessibilityAction(.magicTap) { handle.toggle?() }
         } else {
             content
         }

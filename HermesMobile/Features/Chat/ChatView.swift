@@ -324,6 +324,7 @@ struct ChatView: View {
     let onOpenHermesSessions: ((HermesSessionListEntry) -> Void)?
 
     @State private var draftMessage = ""
+    @State private var callMagicTap = CallMagicTapHandle()
     @State private var draftQuotes: [ComposerQuote] = []
     @State private var draftRevision = 0
     @State private var isScrolledNearBottom = true
@@ -573,6 +574,7 @@ struct ChatView: View {
             botMentions: viewModel.hermesBotChat?.mentions,
             mentionAvatars: viewModel.hermesBotChat?.settings.avatars ?? [:],
             offersHandsFree: isHermesSession,
+            callMagicTap: isHermesSession ? callMagicTap : nil,
             filePathSearch: viewModel.filePathSearch,
             uploadAttachmentErrorMessage: viewModel.uploadAttachmentErrorMessage,
             steerFailure: viewModel.steerFailureMessage.map { message in
@@ -1318,6 +1320,7 @@ struct ChatView: View {
 
     var body: some View {
         chatContent
+            .modifier(CallMagicTap(handle: isHermesSession ? callMagicTap : nil))
             .alert(
                 "Discard Later Messages?",
                 isPresented: $showEditDiscardConfirmation
