@@ -681,6 +681,7 @@ struct MessageComposerView: View {
 
     var body: some View {
         composerWithLifecycle
+        .modifier(CallMagicTap(isEnabled: offersHandsFree) { if canToggleCall { toggleCall() } })
         .sheet(isPresented: isModelSettingsPresented, onDismiss: restoreFocusAfterPresentationIfNeeded) {
             modelSettingsSheet
         }
@@ -890,7 +891,7 @@ struct MessageComposerView: View {
 
                     if offersHandsFree { handsFreeButton }
 
-                    voiceControlButton
+                    voiceOrMuteButton
 
                     actionButton
                 }
@@ -915,7 +916,7 @@ struct MessageComposerView: View {
 
             if offersHandsFree { handsFreeButton }
 
-            voiceControlButton
+            voiceOrMuteButton
 
             actionButton
         }
@@ -994,14 +995,22 @@ struct MessageComposerView: View {
         )
     }
 
+    private var canToggleCall: Bool {
+        voiceNoteRecorder.state == .idle && (handsFree.isOn || !handsFree.holdsMicrophone)
+    }
+
+    private func toggleCall() {
+        if voiceInput.isListening { voiceInput.cancel() }
+        handsFree.toggle()
+    }
+
     private var handsFreeButton: some View {
         Button {
-            if voiceInput.isListening { voiceInput.cancel() }
-            handsFree.toggle()
+            toggleCall()
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: handsFreeSymbol)
-                    .symbolEffect(.pulse, isActive: !reduceMotion && handsFree.phase == .listening)
+                    .symbolEffect(.pulse, isActive: !reduceMotion && handsFree.phase == .listening && !handsFree.isMuted)
                 Text(handsFree.isOn ? "End" : "Call")
             }
             .font(.subheadline.weight(.medium))
@@ -1011,7 +1020,7 @@ struct MessageComposerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(voiceNoteRecorder.state != .idle || (!handsFree.isOn && handsFree.holdsMicrophone))
+        .disabled(!canToggleCall)
         .accessibilityLabel(handsFree.isOn ? "End Call" : "Call")
         .alert("Call", isPresented: Binding(
             get: { handsFree.lastError != nil },
@@ -1026,10 +1035,31 @@ struct MessageComposerView: View {
     private var handsFreeSymbol: String {
         switch handsFree.phase {
         case .off: "phone.fill"
-        case .listening: "waveform"
+        case .listening: handsFree.isMuted ? "mic.slash" : "waveform"
         case .transcribing, .thinking: "ellipsis"
         case .speaking: "speaker.wave.2.fill"
         }
+    }
+
+    @ViewBuilder private var voiceOrMuteButton: some View {
+        if handsFree.isOn { muteButton } else { voiceControlButton }
+    }
+
+    private var muteButton: some View {
+        Button {
+            handsFree.toggleMute()
+        } label: {
+            Image(systemName: handsFree.isMuted ? "mic.slash.fill" : "mic")
+                .font(.system(size: 18, weight: .regular))
+                .frame(width: 44, height: 44)
+                .background(Circle().fill(handsFree.isMuted ? Color.red.opacity(0.18) : Color(.appFillTertiary))
+                    .frame(width: 34, height: 34))
+                .foregroundStyle(handsFree.isMuted ? Color.red : metaControlColor)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Mute")
+        .accessibilityAddTraits(handsFree.isMuted ? .isSelected : [])
     }
 
     private var voiceControlButton: some View {
@@ -1730,5 +1760,18 @@ struct MessageComposerView: View {
         let nsError = error as NSError
         return nsError.domain == NSCocoaErrorDomain
             && nsError.code == CocoaError.Code.userCancelled.rawValue
+    }
+}
+
+private struct CallMagicTap: ViewModifier {
+    let isEnabled: Bool
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.accessibilityAction(.magicTap, action)
+        } else {
+            content
+        }
     }
 }

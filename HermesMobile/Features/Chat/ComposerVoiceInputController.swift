@@ -1486,8 +1486,10 @@ final class HandsFreeVoice {
     private(set) var phase: Phase = .off
     private(set) var lastError: String?
     private(set) var pendingPermissionChatID: String?
+    private(set) var isMuted = false
+    private(set) var isEnding = false
     var isOn: Bool { phase != .off }
-    var holdsMicrophone: Bool { isOn || pendingPermissionChatID != nil }
+    var holdsMicrophone: Bool { isOn || isEnding || pendingPermissionChatID != nil }
 
     func isInCall(_ chatID: String) -> Bool { isOn && hooks?.chatID == chatID }
 
@@ -1529,6 +1531,13 @@ final class HandsFreeVoice {
         hooks = nil
     }
 
+    func toggleMute() {
+        guard isOn else { return }
+        isMuted.toggle()
+        capture.setMuted(isMuted)
+        print("[handsfree] microphone \(isMuted ? "muted" : "unmuted")")
+    }
+
     func toggle() {
         if isOn { return stop() }
         switch AVAudioApplication.shared.recordPermission {
@@ -1558,7 +1567,7 @@ final class HandsFreeVoice {
     }
 
     private func start() {
-        guard !isOn, hooks != nil else { return }
+        guard !isOn, !isEnding, hooks != nil else { return }
         lastError = nil
         do {
             try startAudio()
@@ -1574,7 +1583,10 @@ final class HandsFreeVoice {
         }
         lastSpokenReplyID = hooks?.latestReply()?.id
         PushPresence.shared.updateCall(hooks?.presence())
+        isMuted = false
+        capture.setMuted(false)
         phase = .listening
+        playCue(HandsFreeCue.callStartBuffer)
         loop = Task { [weak self] in await self?.run() }
     }
 
@@ -1601,15 +1613,31 @@ final class HandsFreeVoice {
         holding = nil
         held = []
         noticePlaying = false
+        isMuted = false
+        capture.setMuted(false)
         stopWorkingCue()
         player.stop()
         playerDone?.finish()
         playerDone = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
-        stopAudio()
         PushPresence.shared.updateCall(nil)
         phase = .off
+        playEndCueThenStopAudio()
+    }
+
+    private func playEndCueThenStopAudio() {
+        guard engineRunning() else { return stopAudio() }
+        isEnding = true
+        playCue(HandsFreeCue.callEndBuffer)
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(HandsFreeCue.callEnd.seconds + 0.1))
+            guard let self else { return }
+            self.cueOnPlayer = false
+            self.player.stop()
+            self.stopAudio()
+            self.isEnding = false
+        }
     }
 
     private func run() async {
@@ -2535,14 +2563,20 @@ struct HandsFreeCue {
     static let working = HandsFreeCue(notes: [Note(hertz: 587, seconds: 0.09)], peak: 0.07, decays: true)
     static let voiceStart = HandsFreeCue(notes: [Note(hertz: 660, seconds: 0.05), Note(hertz: 880, seconds: 0.05)], peak: 0.1, decays: true)
     static let voiceEnd = HandsFreeCue(notes: [Note(hertz: 880, seconds: 0.05), Note(hertz: 660, seconds: 0.05)], peak: 0.1, decays: true)
+    static let callStart = HandsFreeCue(notes: [Note(hertz: 523, seconds: 0.08), Note(hertz: 659, seconds: 0.08), Note(hertz: 784, seconds: 0.12)], peak: 0.15, decays: true)
+    static let callEnd = HandsFreeCue(notes: [Note(hertz: 784, seconds: 0.08), Note(hertz: 659, seconds: 0.08), Note(hertz: 523, seconds: 0.12)], peak: 0.15, decays: true)
     static let failureBuffer = failure.buffer()
     static let workingBuffer = working.buffer()
     static let voiceStartBuffer = voiceStart.buffer()
     static let voiceEndBuffer = voiceEnd.buffer()
+    static let callStartBuffer = callStart.buffer()
+    static let callEndBuffer = callEnd.buffer()
 
     let notes: [Note]
     let peak: Float
     let decays: Bool
+
+    var seconds: TimeInterval { notes.reduce(0) { $0 + $1.seconds } }
 
     func samples() -> [Float] {
         let fade = Int(Self.sampleRate * 0.008)
@@ -2594,6 +2628,7 @@ final class HandsFreeCapture: @unchecked Sendable {
     private static let prerollBuffers = 8
     private let lock = NSLock()
     private var armed = false
+    private var muted = false
     private var result: Outcome?
     private var continuation: CheckedContinuation<Outcome, Never>?
     private var onSpeechStart: (@Sendable () -> Void)?
@@ -2626,6 +2661,13 @@ final class HandsFreeCapture: @unchecked Sendable {
 
     func onVoiceStart(_ handler: @escaping @Sendable () -> Void) {
         lock.withLock { onVoice = handler }
+    }
+
+    func setMuted(_ muted: Bool) {
+        lock.withLock {
+            self.muted = muted
+            if muted { restartTake() }
+        }
     }
 
     private func voiceConfirmed() -> Bool {
@@ -2664,7 +2706,7 @@ final class HandsFreeCapture: @unchecked Sendable {
         let now = Date()
         typealias Callback = (@Sendable () -> Void)?
         let (verdict, speechStarted, voiceStarted): (HandsFreeSilenceDetector.Verdict?, Callback, Callback) = lock.withLock {
-            guard armed, let copy = Self.copy(buffer) else { return (nil, nil, nil) }
+            guard armed, !muted, let copy = Self.copy(buffer) else { return (nil, nil, nil) }
             voice.analyze(copy)
             var verdict = detector.push(decibels: decibels, voiceAt: voice.lastVoice(), now: now)
             if detector.heardSpeech {
